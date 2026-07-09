@@ -1,0 +1,192 @@
+// Limit order book, order-map-centric.
+//
+// The load-bearing observation about ITCH: Execute/Cancel/Delete/Replace carry
+// ONLY an order reference -- no price, no side, no symbol. So the hot path is
+// a lookup in the order table, and if each order remembers its price LEVEL,
+// then executes/cancels/deletes never touch any sorted structure at all:
+//
+//   E/C/X/D/U : FlatMap lookup -> bump level qty in place          O(1)
+//   A/F       : FlatMap lookup of (locate,side,price) -> level     O(1);
+//               only a NEW level (minority of adds) touches the sorted map
+//   level dies: erase from sorted map                              O(log L)
+//
+// The per-side std::map is therefore a cold-path index used for ordering /
+// best-price queries only. This is the standard shape of production feed
+// handlers, and it is why they are hash-table-bound, not tree-bound.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "flat_hash.hpp"
+
+namespace lob {
+
+struct Order {          // 16 bytes -- 4 per cache line
+    uint32_t shares;
+    uint32_t price;
+    uint32_t level;     // index into level pool
+    uint16_t locate;
+    uint8_t side;       // 0 = bid, 1 = ask
+    uint8_t _pad;
+};
+static_assert(sizeof(Order) == 16);
+
+struct Level {
+    uint64_t qty;
+    uint32_t price;
+    uint32_t orders;
+};
+
+struct Book {
+    std::map<uint32_t, uint32_t, std::greater<uint32_t>> bids;  // best = begin()
+    std::map<uint32_t, uint32_t> asks;                          // best = begin()
+};
+
+struct Top {
+    uint32_t bid_px = 0, ask_px = 0;
+    uint64_t bid_qty = 0, ask_qty = 0;
+};
+
+class Market {
+  public:
+    Market() : orders_(22), lvlmap_(20) {
+        books_.resize(1 << 16);
+        levels_.reserve(1 << 20);
+    }
+
+    // ---- book mutations (the hot path) --------------------------------
+    void add(uint64_t ref, uint16_t locate, uint8_t side, uint32_t shares,
+             uint32_t price) {
+        uint64_t lk = lvlkey(locate, side, price);
+        uint32_t li;
+        if (uint32_t* p = lvlmap_.find(lk)) {
+            li = *p;
+        } else {
+            li = alloc_level(price);
+            lvlmap_.insert(lk, li);
+            Book& b = books_[locate];
+            if (side == 0) b.bids.emplace(price, li);
+            else b.asks.emplace(price, li);
+        }
+        Level& L = levels_[li];
+        L.qty += shares;
+        L.orders += 1;
+        orders_.insert(ref, Order{shares, price, li, locate, side, 0});
+        ++stat_adds;
+        if (orders_.size() > stat_peak_live) stat_peak_live = orders_.size();
+    }
+
+    // Shared by Execute ('E'), Execute-with-price ('C') and Cancel ('X'):
+    // shares leave the level the order is booked on. 'C' prints at a
+    // different price, but the *book* impact is at the booked level.
+    void reduce(uint64_t ref, uint32_t dec) {
+        Order* o = orders_.find(ref);
+        if (!o) { ++stat_unknown_ref; return; }
+        if (dec > o->shares) { ++stat_over_reduce; dec = o->shares; }
+        finish_reduce(ref, o, dec);
+    }
+
+    void remove(uint64_t ref) {  // 'D'
+        Order* o = orders_.find(ref);
+        if (!o) { ++stat_unknown_ref; return; }
+        finish_reduce(ref, o, o->shares);
+    }
+
+    void replace(uint64_t orig, uint64_t nref, uint32_t shares, uint32_t price) {
+        Order* o = orders_.find(orig);
+        if (!o) { ++stat_unknown_ref; return; }
+        uint16_t locate = o->locate;
+        uint8_t side = o->side;
+        finish_reduce(orig, o, o->shares);          // old order leaves in full
+        add(nref, locate, side, shares, price);     // new ref, price, size
+        --stat_adds;                                // count as replace, not add
+        ++stat_replaces;
+    }
+
+    // ---- queries (cold path) -------------------------------------------
+    Top top(uint16_t locate) const {
+        Top t;
+        const Book& b = books_[locate];
+        if (!b.bids.empty()) {
+            const Level& L = levels_[b.bids.begin()->second];
+            t.bid_px = L.price; t.bid_qty = L.qty;
+        }
+        if (!b.asks.empty()) {
+            const Level& L = levels_[b.asks.begin()->second];
+            t.ask_px = L.price; t.ask_qty = L.qty;
+        }
+        return t;
+    }
+
+    // Top-k (price, qty) pairs, best first.
+    std::vector<std::pair<uint32_t, uint64_t>> depth(uint16_t locate, uint8_t side,
+                                                     size_t k) const {
+        std::vector<std::pair<uint32_t, uint64_t>> out;
+        const Book& b = books_[locate];
+        if (side == 0) {
+            for (auto it = b.bids.begin(); it != b.bids.end() && out.size() < k; ++it)
+                out.emplace_back(levels_[it->second].price, levels_[it->second].qty);
+        } else {
+            for (auto it = b.asks.begin(); it != b.asks.end() && out.size() < k; ++it)
+                out.emplace_back(levels_[it->second].price, levels_[it->second].qty);
+        }
+        return out;
+    }
+
+    size_t live_orders() const { return orders_.size(); }
+    size_t live_levels() const { return levels_.size() - free_.size(); }
+
+    // ---- stats ----------------------------------------------------------
+    uint64_t stat_adds = 0, stat_replaces = 0;
+    uint64_t stat_unknown_ref = 0, stat_over_reduce = 0, stat_zombie_level = 0;
+    size_t stat_peak_live = 0;
+
+  private:
+    static inline uint64_t lvlkey(uint16_t locate, uint8_t side, uint32_t price) {
+        return (uint64_t(locate) << 41) | (uint64_t(side) << 40) | uint64_t(price) << 1 | 1;
+        // <<1|1 keeps the key nonzero even for price 0 / locate 0 (key 0 is
+        // the FlatMap empty sentinel).
+    }
+
+    uint32_t alloc_level(uint32_t price) {
+        uint32_t li;
+        if (!free_.empty()) { li = free_.back(); free_.pop_back(); }
+        else { li = uint32_t(levels_.size()); levels_.emplace_back(); }
+        levels_[li] = Level{0, price, 0};
+        return li;
+    }
+
+    void finish_reduce(uint64_t ref, Order* o, uint32_t dec) {
+        Level& L = levels_[o->level];
+        L.qty -= dec;
+        o->shares -= dec;
+        if (o->shares == 0) {
+            L.orders -= 1;
+            if (L.orders == 0) {
+                if (L.qty != 0) { ++stat_zombie_level; L.qty = 0; }
+                destroy_level(o->locate, o->side, L.price, o->level);
+            }
+            orders_.erase(ref);
+        }
+    }
+
+    void destroy_level(uint16_t locate, uint8_t side, uint32_t price, uint32_t li) {
+        Book& b = books_[locate];
+        if (side == 0) b.bids.erase(price);
+        else b.asks.erase(price);
+        lvlmap_.erase(lvlkey(locate, side, price));
+        free_.push_back(li);
+    }
+
+    std::vector<Book> books_;
+    std::vector<Level> levels_;
+    std::vector<uint32_t> free_;
+    FlatMap<Order> orders_;
+    FlatMap<uint32_t> lvlmap_;
+};
+
+}  // namespace lob

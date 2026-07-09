@@ -1,0 +1,11 @@
+# market data captures (multi-GB; fetch with scripts/fetch_sample.sh)
+data/
+
+# build artifacts
+build/
+itchlob
+*.o
+*.dSYM/
+
+# OS cruft
+.DS_Store
