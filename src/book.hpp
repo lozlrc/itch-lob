@@ -7,18 +7,19 @@
 //
 //   E/C/X/D/U : FlatMap lookup -> bump level qty in place          O(1)
 //   A/F       : FlatMap lookup of (locate,side,price) -> level     O(1);
-//               only a NEW level (minority of adds) touches the sorted map
-//   level dies: erase from sorted map                              O(log L)
+//               only a NEW level touches the sorted per-side vector
+//   level dies: erase from sorted per-side vector (short memmove)
 //
-// The per-side std::map is therefore a cold-path index used for ordering /
-// best-price queries only. This is the standard shape of production feed
-// handlers, and it is why they are hash-table-bound, not tree-bound.
+// The sorted structure is therefore a cold-path index used for ordering /
+// best-price queries only — and after profiling a real day it is a sorted
+// VECTOR, not a tree (see Book below). This is the standard shape of
+// production feed handlers: hash-table-bound, not tree-bound.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
-#include <map>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "flat_hash.hpp"
@@ -41,10 +42,26 @@ struct Level {
     uint32_t orders;
 };
 
+// Price levels per side as SORTED VECTORS with the BEST PRICE AT THE BACK
+// (bids ascending, asks descending). Chosen over std::map after profiling a
+// real trading day: level create/destroy (125M adds / 120M deletes) made
+// tree-node malloc/free the top cost. Level lifecycle clusters near the top
+// of book, so a vector insert/erase memmoves only the short tail behind the
+// best -- and best-price queries become a back() load.
+using Side = std::vector<std::pair<uint32_t, uint32_t>>;  // (price, level idx)
+
 struct Book {
-    std::map<uint32_t, uint32_t, std::greater<uint32_t>> bids;  // best = begin()
-    std::map<uint32_t, uint32_t> asks;                          // best = begin()
+    Side bids;  // ascending price  -> best bid  = back()
+    Side asks;  // descending price -> best ask  = back()
 };
+
+inline Side::iterator side_find(Side& v, uint32_t px, bool ascending) {
+    return ascending
+        ? std::lower_bound(v.begin(), v.end(), px,
+                           [](const auto& a, uint32_t p) { return a.first < p; })
+        : std::lower_bound(v.begin(), v.end(), px,
+                           [](const auto& a, uint32_t p) { return a.first > p; });
+}
 
 struct Top {
     uint32_t bid_px = 0, ask_px = 0;
@@ -69,8 +86,8 @@ class Market {
             li = alloc_level(price);
             lvlmap_.insert(lk, li);
             Book& b = books_[locate];
-            if (side == 0) b.bids.emplace(price, li);
-            else b.asks.emplace(price, li);
+            Side& v = side == 0 ? b.bids : b.asks;
+            v.insert(side_find(v, price, side == 0), {price, li});
         }
         Level& L = levels_[li];
         L.qty += shares;
@@ -112,11 +129,11 @@ class Market {
         Top t;
         const Book& b = books_[locate];
         if (!b.bids.empty()) {
-            const Level& L = levels_[b.bids.begin()->second];
+            const Level& L = levels_[b.bids.back().second];
             t.bid_px = L.price; t.bid_qty = L.qty;
         }
         if (!b.asks.empty()) {
-            const Level& L = levels_[b.asks.begin()->second];
+            const Level& L = levels_[b.asks.back().second];
             t.ask_px = L.price; t.ask_qty = L.qty;
         }
         return t;
@@ -127,13 +144,9 @@ class Market {
                                                      size_t k) const {
         std::vector<std::pair<uint32_t, uint64_t>> out;
         const Book& b = books_[locate];
-        if (side == 0) {
-            for (auto it = b.bids.begin(); it != b.bids.end() && out.size() < k; ++it)
-                out.emplace_back(levels_[it->second].price, levels_[it->second].qty);
-        } else {
-            for (auto it = b.asks.begin(); it != b.asks.end() && out.size() < k; ++it)
-                out.emplace_back(levels_[it->second].price, levels_[it->second].qty);
-        }
+        const Side& v = side == 0 ? b.bids : b.asks;
+        for (auto it = v.rbegin(); it != v.rend() && out.size() < k; ++it)
+            out.emplace_back(levels_[it->second].price, levels_[it->second].qty);
         return out;
     }
 
@@ -176,8 +189,8 @@ class Market {
 
     void destroy_level(uint16_t locate, uint8_t side, uint32_t price, uint32_t li) {
         Book& b = books_[locate];
-        if (side == 0) b.bids.erase(price);
-        else b.asks.erase(price);
+        Side& v = side == 0 ? b.bids : b.asks;
+        v.erase(side_find(v, price, side == 0));
         lvlmap_.erase(lvlkey(locate, side, price));
         free_.push_back(li);
     }

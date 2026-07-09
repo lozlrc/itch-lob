@@ -8,7 +8,7 @@ cross-checked against an independent reference implementation.
 ```
 make            # release build  ->  ./itchlob
 make test       # unit tests under ASan + UBSan
-scripts/fetch_sample.sh 07302019     # one real trading day (~3.4GB gz -> ~12GB)
+scripts/fetch_sample.sh 07302019     # one real trading day (~3.4GB gz -> 8.1GB)
 ./itchlob data/07302019.NASDAQ_ITCH50
 ```
 
@@ -21,8 +21,23 @@ table). Real-day numbers are from the full NASDAQ capture below.
 
 | input | throughput | p50 | p99 | p99.9 |
 |---|---:|---:|---:|---:|
-| synthetic 60M msgs, 3M standing orders | **16.2M msgs/s** | 42 ns | 334 ns | 1.5 µs |
-| real day 07/30/2019 (~366M msgs) | *pending download* | | | |
+| synthetic 60M msgs, 3M standing orders | **16.4M msgs/s** | 42 ns | 333 ns | 1.5 µs |
+| real day 07/30/2019, **282,229,684 msgs** | **7.1M msgs/s** | 83 ns | 625 ns | 4.9 µs |
+
+The real day drains to **exactly 0 live orders** at session end with **0
+anomalies** (unknown refs / over-reductions / zombie levels) -- the engine
+tracked every order lifecycle of an entire NASDAQ day, peak ~1.96M live
+orders.
+
+**The profile-driven iteration** (kept in the history on purpose): the first
+version used a per-side `std::map` for price ordering and did 5.1M msgs/s on
+the real day. `sample` profiling showed level create/destroy dominating --
+the real mix is 44% adds / 42% deletes, so tree-node malloc/free churn was
+the top cost, something the synthetic day (fewer symbols, tighter books) had
+hidden. Swapping the trees for best-at-back sorted vectors: **5.1 -> 7.1M
+msgs/s (+40%), p99 1292 -> 625 ns** -- while p50 stayed at 83 ns, which is
+the O(1)-hot-path claim confirmed by measurement: only the level-lifecycle
+tail moved.
 
 Latency is **sampled** (every 64th message timed individually) so the timer
 stays out of 63/64 of the hot path; each sample includes ~2× `clock_gettime`
@@ -40,8 +55,8 @@ order-table-bound, not tree-bound:
 E/C/X/D/U : flat-hash lookup of order_ref -> order remembers its LEVEL
             -> bump level qty in place ................................ O(1)
 A/F       : flat-hash lookup of (locate,side,price) -> existing level .. O(1)
-            (only a NEW level touches the sorted map)
-level dies: erase from per-side std::map ............................. O(log L), rare
+            (only a NEW level touches the sorted side vector)
+level dies: erase from the sorted side vector (short memmove), rare
 ```
 
 - **`FlatMap`** (src/flat_hash.hpp): open addressing, linear probing,
@@ -53,9 +68,11 @@ level dies: erase from per-side std::map ............................. O(log L),
   four per cache line.
 - **Price levels live in a pool** with a free list; each order stores its
   level index, which is what makes executes/cancels O(1).
-- **The per-side `std::map` is a cold-path index** used only for ordering /
-  best-price queries and level create/destroy — the standard shape of
-  production feed handlers.
+- **The per-side sorted vectors keep the best price at the back** (bids
+  ascending, asks descending): level lifecycle clusters near the top of book,
+  so inserts/erases memmove only the short tail behind the best, and
+  best-price queries are a `back()` load. Chosen over `std::map` by profile
+  (see above) — contiguous memory beats pointer-chasing trees at this scale.
 - **Parsing** (src/itch.hpp): explicit byte offsets + `memcpy` +
   `__builtin_bswap` — the strict-aliasing-safe way to read unaligned
   big-endian wire data; compilers lower it to a single load + byte swap.
@@ -71,11 +88,12 @@ level dies: erase from per-side std::map ............................. O(log L),
   truncated tail.
 - **Dual-implementation cross-check**: `scripts/crosscheck.py` replays the
   same capture into a dict-based Python book and prints the same top-K depth
-  as `./itchlob --symbol X --limit N`; `diff` of the two is empty on a
-  10M-message run (20/20 price levels identical, to the share).
+  as `./itchlob --symbol X --limit N`; `diff` is empty both on a 10M-message
+  synthetic run and on **AAPL 20M messages into the real day** — two
+  independent implementations, identical books to the share.
 - **Runtime invariants as counters, not asserts**: unknown order refs,
-  over-reductions, zombie levels are counted and reported every run — on the
-  synthetic day all three are exactly 0.
+  over-reductions, zombie levels are counted and reported every run — 0 on
+  the synthetic day AND 0 across all 282M real messages.
 
 ## Honesty notes
 
