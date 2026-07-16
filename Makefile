@@ -9,13 +9,23 @@ itchlob: src/main.cpp src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp
 genitch: tools/gen_synth.cpp
 	$(CXX) $(CXXFLAGS) -o $@ tools/gen_synth.cpp
 
-test: tests/test_book.cpp src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp
+# Unit tests under ASan + UBSan.
+test: tests/test_book.cpp tests/test_ring.cpp src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp src/ring.hpp
 	@mkdir -p build
 	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/tests tests/test_book.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_ring tests/test_ring.cpp
 	./build/tests
+	./build/test_ring
+
+# Ring stress under ThreadSanitizer (mutually exclusive with ASan, so it gets
+# its own target). This is what certifies the acquire/release annotations.
+tsan: tests/test_ring.cpp src/ring.hpp
+	@mkdir -p build
+	$(CXX) -std=c++20 -O1 -g -fsanitize=thread -Isrc -o build/test_ring_tsan tests/test_ring.cpp
+	./build/test_ring_tsan
 
 clean:
 	rm -f itchlob genitch
 	rm -rf build
 
-.PHONY: all test clean
+.PHONY: all test tsan clean
