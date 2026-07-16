@@ -4,6 +4,9 @@ data/
 # build artifacts
 build/
 itchlob
+pipeline
+bench_ring
+genitch
 *.o
 *.dSYM/
 

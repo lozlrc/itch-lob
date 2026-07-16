@@ -1,17 +1,24 @@
 CXX      ?= clang++
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -DNDEBUG
 
-all: itchlob genitch
+all: itchlob pipeline bench_ring genitch
 
 itchlob: src/main.cpp src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp
 	$(CXX) $(CXXFLAGS) -o $@ src/main.cpp
+
+pipeline: src/pipeline_main.cpp src/pipeline.hpp src/engine.hpp src/book.hpp \
+          src/flat_hash.hpp src/itch.hpp src/ring.hpp src/signal.hpp src/exec.hpp src/hist.hpp
+	$(CXX) $(CXXFLAGS) -o $@ src/pipeline_main.cpp
+
+bench_ring: tools/bench_ring.cpp src/ring.hpp src/engine.hpp
+	$(CXX) $(CXXFLAGS) -o $@ tools/bench_ring.cpp
 
 genitch: tools/gen_synth.cpp
 	$(CXX) $(CXXFLAGS) -o $@ tools/gen_synth.cpp
 
 # Unit tests under ASan + UBSan.
 HDRS = src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp src/ring.hpp \
-       src/signal.hpp src/exec.hpp
+       src/signal.hpp src/exec.hpp src/hist.hpp src/pipeline.hpp
 test: tests/test_book.cpp tests/test_ring.cpp tests/test_pipeline.cpp $(HDRS)
 	@mkdir -p build
 	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/tests tests/test_book.cpp
@@ -29,7 +36,7 @@ tsan: tests/test_ring.cpp src/ring.hpp
 	./build/test_ring_tsan
 
 clean:
-	rm -f itchlob genitch
+	rm -f itchlob pipeline bench_ring genitch
 	rm -rf build
 
 .PHONY: all test tsan clean

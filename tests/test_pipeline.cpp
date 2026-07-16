@@ -10,6 +10,7 @@
 
 #include "engine.hpp"
 #include "exec.hpp"
+#include "hist.hpp"
 #include "signal.hpp"
 
 using lob::Action;
@@ -312,12 +313,53 @@ static void test_full_chain() {
     std::puts("full chain ......... ok");
 }
 
+// ---- latency histogram ------------------------------------------------------
+static void test_hist() {
+    {
+        lob::LatHist h;  // empty
+        assert(h.count() == 0 && h.pct(0.5) == 0 && h.min() == 0 && h.max() == 0);
+    }
+    {
+        lob::LatHist h;  // values < 64 are exact
+        for (uint64_t v = 0; v < 64; ++v) h.record(v);
+        assert(h.count() == 64 && h.min() == 0 && h.max() == 63);
+        assert(h.pct(0.0) == 0);
+        assert(h.pct(1.0) == 63);
+        assert(h.pct(0.5) == 31);  // rank q*(n-1) convention, like RunResult
+    }
+    {
+        // large values: bucket midpoint within 1/128 (~0.8%) of the truth
+        lob::LatHist h;
+        for (uint64_t v : {1000ull, 25000ull, 800000ull, 3000000000ull}) {
+            lob::LatHist single;
+            single.record(v);
+            const uint64_t got = single.pct(0.5);
+            const double err = double(got > v ? got - v : v - got) / double(v);
+            assert(err <= 1.0 / 128.0 + 1e-9);
+            h.record(v);
+        }
+        assert(h.count() == 4);
+        assert(h.max() == 3000000000ull && h.min() == 1000);
+        // p50 of {1000, 25000, 800000, 3e9}: rank 1 -> ~25000
+        const uint64_t p50 = h.pct(0.5);
+        assert(p50 > 24000 && p50 < 26000);
+    }
+    {
+        lob::LatHist h;  // uniform 1..100000: p99 within a bucket of 99000
+        for (uint64_t v = 1; v <= 100000; ++v) h.record(v);
+        const uint64_t p99 = h.pct(0.99);
+        assert(p99 > 97500 && p99 < 100500);
+    }
+    std::puts("lat hist ........... ok");
+}
+
 int main() {
     test_imbalance();
     test_threshold();
     test_risk_gate();
     test_matching_engine();
     test_full_chain();
+    test_hist();
     std::puts("ALL PIPELINE TESTS PASSED");
     return 0;
 }
