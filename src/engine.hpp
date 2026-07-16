@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -34,9 +35,30 @@ inline uint64_t now_ns() {
 #endif
 }
 
+// Book-event hook. Feed is templated on a listener POLICY, not wired through
+// a virtual interface: with the default NullListener every hook site is an
+// `if constexpr (false)` and the compiler emits exactly the pre-hook binary --
+// no pointer test, no call, no dead argument setup. That is what keeps the
+// pure-book replay numbers identical whether or not a strategy is attached
+// (measured: see README). A non-null listener receives, once per applied
+// book-mutating message:
+//
+//   on_book_event(const Market&, locate, itch_timestamp_ns)
+//
+// i.e. a const view of the affected book (query top(locate)/depth() for the
+// touched side/levels) AFTER the event was applied. R/system/trade messages
+// don't fire it. If a reduce/delete referenced an unknown order the book is
+// unchanged but the hook still fires; on the real day that path never runs
+// (0 anomalies), and listeners must treat the book as state, not as a diff.
+struct NullListener {};
+
+template <class Listener = NullListener>
 class Feed {
   public:
+    static constexpr bool kHooked = !std::is_same_v<Listener, NullListener>;
+
     Feed() : loc2sym_(1 << 16) {}
+    explicit Feed(Listener& l) : loc2sym_(1 << 16), listener_(&l) {}
 
     inline void handle(const uint8_t* m) {
         using namespace itch;
@@ -48,18 +70,22 @@ class Feed {
                 mkt.add(be64(m + off::a_ref), be16(m + off::locate),
                         m[off::a_side] == 'B' ? 0 : 1, be32(m + off::a_shares),
                         be32(m + off::a_price));
+                hook(m);
                 break;
             case Executed:
             case ExecutedPx:  // prints at another price; BOOK impact is identical
             case Cancel:
                 mkt.reduce(be64(m + off::e_ref), be32(m + off::e_shares));
+                hook(m);
                 break;
             case Delete:
                 mkt.remove(be64(m + off::d_ref));
+                hook(m);
                 break;
             case Replace:
                 mkt.replace(be64(m + off::u_orig), be64(m + off::u_new),
                             be32(m + off::u_shares), be32(m + off::u_price));
+                hook(m);
                 break;
             case StockDir: {
                 uint16_t loc = be16(m + off::locate);
@@ -84,8 +110,15 @@ class Feed {
     uint64_t cnt[256] = {};
 
   private:
+    inline void hook(const uint8_t* m) {
+        if constexpr (kHooked)
+            listener_->on_book_event(mkt, itch::be16(m + itch::off::locate),
+                                     itch::be48(m + itch::off::timestamp));
+    }
+
     std::vector<std::string> loc2sym_;
     std::unordered_map<std::string, uint16_t> sym2loc_;
+    Listener* listener_ = nullptr;
 };
 
 struct RunResult {
@@ -105,7 +138,8 @@ struct RunResult {
 };
 
 // sample_every must be a power of two (0 disables sampling).
-inline RunResult run_file(const std::string& path, Feed& feed, uint64_t limit,
+template <class F>
+inline RunResult run_file(const std::string& path, F& feed, uint64_t limit,
                           uint64_t sample_every) {
     RunResult r;
     int fd = ::open(path.c_str(), O_RDONLY);
