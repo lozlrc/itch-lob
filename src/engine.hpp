@@ -60,6 +60,11 @@ class Feed {
     Feed() : loc2sym_(1 << 16) {}
     explicit Feed(Listener& l) : loc2sym_(1 << 16), listener_(&l) {}
 
+    // Late binding for wiring cycles: a listener chain usually ends at a
+    // MatchingEngine that reads THIS feed's market, so it can only be
+    // constructed after the feed. Bind it here before replaying.
+    void set_listener(Listener& l) { listener_ = &l; }
+
     inline void handle(const uint8_t* m) {
         using namespace itch;
         const uint8_t t = m[0];
@@ -111,9 +116,11 @@ class Feed {
 
   private:
     inline void hook(const uint8_t* m) {
-        if constexpr (kHooked)
-            listener_->on_book_event(mkt, itch::be16(m + itch::off::locate),
-                                     itch::be48(m + itch::off::timestamp));
+        if constexpr (kHooked) {
+            if (listener_)  // one predicted branch; only in hooked builds
+                listener_->on_book_event(mkt, itch::be16(m + itch::off::locate),
+                                         itch::be48(m + itch::off::timestamp));
+        }
     }
 
     std::vector<std::string> loc2sym_;
