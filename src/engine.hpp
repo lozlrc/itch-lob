@@ -1,4 +1,4 @@
-// Feed engine: mmap the capture, walk the [u16 len | msg] framing, dispatch
+// Feed engine: read blocks from the capture, walk the [u16 len | msg] framing, dispatch
 // into the book. Latency is measured by SAMPLING (default: every 64th message
 // is timed individually); throughput is measured over the whole run. Sampling
 // keeps the timer out of 63/64 of the hot path so the throughput number stays
@@ -13,8 +13,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -279,49 +282,64 @@ struct RunResult {
     }
 };
 
+// Single-threaded file replays share this loop. Time the reads as part of
+// throughput and let each driver time dispatch in its sample callback.
+// Lookahead stops at the end of each block. The largest incomplete frame
+// is a two-byte length plus one byte less than a full uint16_t payload.
+template <class Result, class F, class Sample>
+inline void replay_blocks(Result& r, const std::string& path, F& feed, uint64_t limit,
+                          uint64_t sample_every, unsigned lookahead, Sample sample) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { std::perror("open"); return; }
+    constexpr size_t block = 1u << 20;
+    auto buf = std::make_unique_for_overwrite<uint8_t[]>(block + 65536);
+    size_t carry = 0;
+    const uint64_t mask = sample_every - 1;
+    const uint64_t t_start = now_ns();
+    while (r.msgs < limit) {
+        const ssize_t n = ::read(fd, buf.get() + carry, block);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) std::perror("read");
+            r.truncated = n < 0 || carry != 0;
+            break;
+        }
+        const uint8_t* p = buf.get();
+        const uint8_t* end = p + carry + n;
+        Lookahead<F> ahead(feed, p, end, lookahead);
+        while (end - p >= 2 && r.msgs < limit) {
+            ahead.step();
+            const uint16_t len = itch::be16(p);
+            if (end - p - 2 < len) break;  // carry the prefix and payload together
+            p += 2;
+            if (sample_every && (r.msgs & mask) == 0)
+                sample(p, len);
+            else
+                feed.handle(p, len);
+            p += len;
+            ++r.msgs;
+        }
+        r.bytes += p - buf.get();
+        if (r.msgs == limit) break;
+        carry = size_t(end - p);
+        if (carry) std::memmove(buf.get(), p, carry);
+    }
+    r.wall_s = double(now_ns() - t_start) / 1e9;
+    ::close(fd);
+}
+
 // sample_every must be a power of two (0 disables sampling).
 template <class F>
 inline RunResult run_file(const std::string& path, F& feed, uint64_t limit,
                           uint64_t sample_every,
                           unsigned lookahead = kDefaultLookahead) {
     RunResult r;
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) { std::perror("open"); return r; }
-    struct stat st{};
-    ::fstat(fd, &st);
-    const size_t size = size_t(st.st_size);
-    void* base = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (base == MAP_FAILED) { std::perror("mmap"); return r; }
-    ::madvise(base, size, MADV_SEQUENTIAL);
-    ::madvise(base, size, MADV_WILLNEED);
-
-    const uint8_t* p = static_cast<const uint8_t*>(base);
-    const uint8_t* end = p + size;
-    const uint64_t mask = sample_every ? sample_every - 1 : ~0ull;
     if (sample_every) r.lat_ns.reserve(limit == ~0ull ? (1u << 23) : limit / sample_every + 1);
-
-    const uint64_t t_start = now_ns();
-    Lookahead<F> ahead(feed, p, end, lookahead);
-    while (end - p >= 2 && r.msgs < limit) {
-        ahead.step();
-        const uint16_t len = itch::be16(p);
-        if (end - p - 2 < len) { r.truncated = true; break; }
-        p += 2;
-        if (sample_every && (r.msgs & mask) == 0) {
-            const uint64_t t0 = now_ns();
-            feed.handle(p, len);
-            r.lat_ns.push_back(uint32_t(now_ns() - t0));
-        } else {
-            feed.handle(p, len);
-        }
-        p += len;
-        ++r.msgs;
-    }
-    if (r.msgs < limit && p != end) r.truncated = true;  // half a length prefix
-    r.wall_s = double(now_ns() - t_start) / 1e9;
-    r.bytes = uint64_t(p - static_cast<const uint8_t*>(base));
-    ::munmap(base, size);
+    replay_blocks(r, path, feed, limit, sample_every, lookahead, [&](const uint8_t* p, size_t len) {
+        const uint64_t t0 = now_ns();
+        feed.handle(p, len);
+        r.lat_ns.push_back(uint32_t(now_ns() - t0));
+    });
     std::sort(r.lat_ns.begin(), r.lat_ns.end());
     return r;
 }

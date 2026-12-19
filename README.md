@@ -57,8 +57,9 @@ orders. Three changes got it here, each found by measuring:
    price at the back only moves a short tail.
 2. **Prefetching a few messages ahead** (+14 to 20%). Nearly every message is one
    lookup in a table of millions of orders, so the book waits on memory. The
-   handler now starts loading the slots for the next 8 messages early. On a file
-   it can always see 8 ahead. Live, it only sees what's in the packet it has.
+   handler starts loading the slots for the next 8 messages early. File
+   lookahead stops at the end of each block. The UDP driver handles messages
+   directly as the sequencer delivers them.
 3. **No table growth during the day.** The old price-level table doubled in
    mid-session, which stopped everything for about 9 ms, once. Sizing it up
    front removed that pause. The current book has dropped that table entirely.
@@ -127,6 +128,8 @@ from the best price first, then use binary search for deeper prices. Reducing
 an order on a surviving level needs no price search.
 
 **Feed handler** ([engine.hpp](src/engine.hpp), [itch.hpp](src/itch.hpp)).
+Single-threaded replays read the file in blocks and carry an unfinished
+message into the next block. The threaded driver still maps the capture.
 Fields are read with fixed offsets and `memcpy`, after one length check per
 message. The strategy hangs off compile-time hooks, so a build without a strategy
 contains no trace of them.

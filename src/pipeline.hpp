@@ -1,9 +1,9 @@
 // Tick-to-trade pipeline: the full chain assembled, plus two replay drivers.
 //
-//   mmap ITCH file -> parse -> book -> hook -> imbalance -> threshold
+//   read ITCH file -> parse -> book -> hook -> imbalance -> threshold
 //                                   -> risk gate -> sim match -> fills
 //
-// Single-threaded driver: same mmap/framing walk as engine.hpp's run_file,
+// Single-threaded driver: same block reader as engine.hpp's run_file,
 // but "latency" now means the WHOLE chain for one message -- parse, book
 // mutation, signal, risk decision, match, fill accounting -- recorded into
 // log-linear histograms (hist.hpp), sampled 1/64 like the pure-book path so
@@ -115,36 +115,14 @@ inline PipeResult run_pipeline_file(const std::string& path, PipelineFeed& feed,
                                     uint64_t sample_every,
                                     unsigned lookahead = kDefaultLookahead) {
     PipeResult r;
-    auto m = detail::map_file(path);
-    if (!m.base) return r;
-    const uint8_t* p = m.base;
-    const uint8_t* end = p + m.size;
-    const uint64_t mask = sample_every ? sample_every - 1 : ~0ull;
-
-    const uint64_t t_start = now_ns();
-    Lookahead<PipelineFeed> ahead(feed, p, end, lookahead);
-    while (end - p >= 2 && r.msgs < limit) {
-        ahead.step();
-        const uint16_t len = itch::be16(p);
-        if (end - p - 2 < len) { r.truncated = true; break; }
-        p += 2;
-        if (sample_every && (r.msgs & mask) == 0) {
-            const uint64_t fills_before = fills.stat_fills;
-            const uint64_t t0 = now_ns();
-            feed.handle(p, len);
-            const uint64_t dt = now_ns() - t0;
-            r.lat.record(dt);
-            if (fills.stat_fills > fills_before) r.lat_fill.record(dt);
-        } else {
-            feed.handle(p, len);
-        }
-        p += len;
-        ++r.msgs;
-    }
-    if (r.msgs < limit && p != end) r.truncated = true;
-    r.wall_s = double(now_ns() - t_start) / 1e9;
-    r.bytes = uint64_t(p - m.base);
-    ::munmap(const_cast<uint8_t*>(m.base), m.size);
+    replay_blocks(r, path, feed, limit, sample_every, lookahead, [&](const uint8_t* p, size_t len) {
+        const uint64_t fills_before = fills.stat_fills;
+        const uint64_t t0 = now_ns();
+        feed.handle(p, len);
+        const uint64_t dt = now_ns() - t0;
+        r.lat.record(dt);
+        if (fills.stat_fills > fills_before) r.lat_fill.record(dt);
+    });
     return r;
 }
 
