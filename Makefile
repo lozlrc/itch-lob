@@ -30,13 +30,13 @@ HDRS = src/engine.hpp src/book.hpp src/flat_hash.hpp src/itch.hpp src/ring.hpp \
 test: tests/test_book.cpp tests/test_ring.cpp tests/test_pipeline.cpp tests/test_robust.cpp \
       tests/test_sim.cpp tests/test_mold.cpp tests/test_oms.cpp $(HDRS)
 	@mkdir -p build
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/tests tests/test_book.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_ring tests/test_ring.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_pipeline tests/test_pipeline.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_robust tests/test_robust.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_sim tests/test_sim.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_mold tests/test_mold.cpp
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Isrc -o build/test_oms tests/test_oms.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/tests tests/test_book.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_ring tests/test_ring.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_pipeline tests/test_pipeline.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_robust tests/test_robust.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_sim tests/test_sim.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_mold tests/test_mold.cpp
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc -o build/test_oms tests/test_oms.cpp
 	./build/tests
 	./build/test_ring
 	./build/test_pipeline

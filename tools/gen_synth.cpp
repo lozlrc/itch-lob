@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     // stock directory
     for (int s = 0; s < n_sym; ++s) {
         std::memset(m, ' ', 39); m[0] = 'R'; wbe16(m + 1, uint16_t(s + 1));
-        char sym[9]; std::snprintf(sym, sizeof sym, "SY%04d", s);
+        char sym[16]; std::snprintf(sym, sizeof sym, "SY%04d", s);
         std::memcpy(m + 11, sym, 6);
         frame(m, 39);
     }

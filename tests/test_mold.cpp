@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <random>
 
 #include "mold.hpp"
@@ -37,7 +38,7 @@ struct Sink {
 };
 static size_t push(Receiver& r, Sink& s, const Bytes& exact, uint64_t now) {
     std::unique_ptr<uint8_t[]> p(new uint8_t[exact.size()]);  // ASan guards the end
-    std::memcpy(p.get(), exact.data(), exact.size());
+    if (!exact.empty()) std::memcpy(p.get(), exact.data(), exact.size());
     return r.on_packet(p.get(), exact.size(), now, s);
 }
 

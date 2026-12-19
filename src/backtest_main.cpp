@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
                 "ticks,1s");
     size_t k = 0;
     for (const Row& r : rows) {
-        uint64_t fills = 0, shares = 0;
+        uint64_t fills = 0, shares = 0, marked = 0;
         double pnl = 0, fees = 0, mark = 0;
         std::string per;
         for (const auto& s : syms) {
@@ -92,14 +92,15 @@ int main(int argc, char** argv) {
             shares += a.shares;
             pnl += p;
             fees += double(a.fees) / 1e4;
-            mark += sim.avg_markout() * double(a.shares);
+            mark += sim.avg_markout() * double(sim.markout_shares());
+            marked += sim.markout_shares();
             char buf[96];
             std::snprintf(buf, sizeof buf, "   %s %.0f%s", s.first.c_str(), p,
                           a.position ? " (open)" : "");
             per += buf;
         }
         std::printf("%-40s %9" PRIu64 " %10" PRIu64 " %12.0f %10.0f %9.1f\n   %s\n",
-                    r.name.c_str(), fills, shares, pnl, fees, shares ? mark / double(shares) : 0.0,
+                    r.name.c_str(), fills, shares, pnl, fees, marked ? mark / double(marked) : 0.0,
                     per.c_str());
     }
     return 0;

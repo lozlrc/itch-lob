@@ -164,6 +164,7 @@ class SymbolSim {
     uint64_t late_cancels() const { return late_cancels_; }
     // Average ticks the mid moved in our favour `markout_ns` after each fill.
     // Negative = we were mostly filled just before the price went against us.
+    uint64_t markout_shares() const { return uint64_t(markout_shares_); }
     double avg_markout() const {
         return markout_shares_ ? double(markout2_) / 2.0 / double(markout_shares_) : 0.0;
     }
