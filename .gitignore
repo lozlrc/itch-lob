@@ -6,6 +6,7 @@ build/
 itchlob
 pipeline
 backtest
+udp_replay
 bench_ring
 genitch
 *.o
