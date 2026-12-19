@@ -26,9 +26,11 @@
 
 namespace lob {
 
-struct Order {          // 16 bytes -- 4 per cache line
+struct Order {          // 16 bytes
     uint32_t shares;
-    uint32_t price;
+    uint32_t seq;       // arrival order: lower = earlier = ahead in the queue.
+                        // Order refs can NOT stand in for this: on 07/30/2019
+                        // 74% of new refs are lower than one already seen.
     uint32_t level;     // index into level pool
     uint16_t locate;
     uint8_t side;       // 0 = bid, 1 = ask
@@ -70,14 +72,30 @@ struct Top {
 
 class Market {
   public:
-    Market() : orders_(22), lvlmap_(20) {
+    // Table sizes are powers of two, chosen so a full NASDAQ day never grows
+    // them mid-session (stat: growths()). 07/30/2019 peaks at 1.96M live
+    // orders and crosses 734K live levels, which is where a 2^20 level table
+    // used to stop the engine for ~9 ms. Pass larger values for busier days.
+    explicit Market(size_t orders_pow2 = 22, size_t levels_pow2 = 21)
+        : orders_(orders_pow2), lvlmap_(levels_pow2) {
         books_.resize(1 << 16);
-        levels_.reserve(1 << 20);
+        levels_.reserve(size_t(1) << levels_pow2);
+        free_.reserve(size_t(1) << levels_pow2);
     }
 
     // ---- book mutations (the hot path) --------------------------------
-    void add(uint64_t ref, uint16_t locate, uint8_t side, uint32_t shares,
+    // Returns false, leaving the book untouched, if the order can't exist
+    // (zero ref, size or price) or its ref is already live. Accepting a
+    // duplicate ref would strand the first order's shares on a level that no
+    // later message can ever clear.
+    bool add(uint64_t ref, uint16_t locate, uint8_t side, uint32_t shares,
              uint32_t price) {
+        if ((ref == 0) | (shares == 0) | (price == 0)) [[unlikely]] {
+            ++stat_bad_order;
+            return false;
+        }
+        Order* slot = orders_.insert_new(ref);
+        if (!slot) [[unlikely]] { ++stat_dup_ref; return false; }
         uint64_t lk = lvlkey(locate, side, price);
         uint32_t li;
         if (uint32_t* p = lvlmap_.find(lk)) {
@@ -92,9 +110,10 @@ class Market {
         Level& L = levels_[li];
         L.qty += shares;
         L.orders += 1;
-        orders_.insert(ref, Order{shares, price, li, locate, side, 0});
+        *slot = Order{shares, next_seq_++, li, locate, side, 0};
         ++stat_adds;
         if (orders_.size() > stat_peak_live) stat_peak_live = orders_.size();
+        return true;
     }
 
     // Shared by Execute ('E'), Execute-with-price ('C') and Cancel ('X'):
@@ -119,7 +138,7 @@ class Market {
         uint16_t locate = o->locate;
         uint8_t side = o->side;
         finish_reduce(orig, o, o->shares);          // old order leaves in full
-        add(nref, locate, side, shares, price);     // new ref, price, size
+        if (!add(nref, locate, side, shares, price)) return;
         --stat_adds;                                // count as replace, not add
         ++stat_replaces;
     }
@@ -150,12 +169,36 @@ class Market {
         return out;
     }
 
+    const Order* order(uint64_t ref) const { return orders_.find(ref); }
+    uint32_t price_of(const Order& o) const { return levels_[o.level].price; }
+    // Arrival number the next accepted order will get.
+    uint32_t next_seq() const { return next_seq_; }
+    // Displayed shares at one exact price (0 if there is no such level).
+    uint64_t qty_at(uint16_t locate, uint8_t side, uint32_t price) const {
+        const uint32_t* li = lvlmap_.find(lvlkey(locate, side, price));
+        return li ? levels_[*li].qty : 0;
+    }
+
+    void prefetch_order(uint64_t ref) const { orders_.prefetch(ref); }
+    void prefetch_level(uint16_t locate, uint8_t side, uint32_t price) const {
+        lvlmap_.prefetch(lvlkey(locate, side, price));
+    }
+
     size_t live_orders() const { return orders_.size(); }
     size_t live_levels() const { return levels_.size() - free_.size(); }
+
+    // Table growths since construction; anything but 0 was a latency stall.
+    uint64_t growths() const { return orders_.growths() + lvlmap_.growths(); }
+    // Every way the feed and the book can disagree, in one number.
+    uint64_t anomalies() const {
+        return stat_unknown_ref + stat_over_reduce + stat_zombie_level +
+               stat_dup_ref + stat_bad_order;
+    }
 
     // ---- stats ----------------------------------------------------------
     uint64_t stat_adds = 0, stat_replaces = 0;
     uint64_t stat_unknown_ref = 0, stat_over_reduce = 0, stat_zombie_level = 0;
+    uint64_t stat_dup_ref = 0, stat_bad_order = 0;
     size_t stat_peak_live = 0;
 
   private:
@@ -198,6 +241,7 @@ class Market {
     std::vector<Book> books_;
     std::vector<Level> levels_;
     std::vector<uint32_t> free_;
+    uint32_t next_seq_ = 1;
     FlatMap<Order> orders_;
     FlatMap<uint32_t> lvlmap_;
 };

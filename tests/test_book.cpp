@@ -111,7 +111,7 @@ static void test_market() {
 // ---- wire offsets through Feed::handle ---------------------------------------
 static void test_wire() {
     lob::Feed f;
-    auto push = [&](const std::vector<uint8_t>& m) { f.handle(m.data()); };
+    auto push = [&](const std::vector<uint8_t>& m) { f.handle(m.data(), m.size()); };
     push(msg_R(7, "AAPL"));
     assert(f.locate_of("AAPL") == 7);
     push(msg_A(100, 7, 'B', 300, 1500000));
@@ -151,7 +151,7 @@ static void test_framing() {
 
     lob::Feed f;
     auto r = lob::run_file(path, f, ~0ull, 2);
-    assert(r.msgs == 3);
+    assert(r.msgs == 3 && r.truncated);
     auto t = f.mkt.top(9);
     assert(t.bid_px == 100000 && t.ask_px == 101000);
     std::puts("framing ............ ok");

@@ -16,12 +16,13 @@
 #include <cstring>
 #include <string>
 
+#include "cli.hpp"
 #include "pipeline.hpp"
 
 static void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s <itch50-file> [--threaded] [--limit N] [--sample POW2]\n"
-                 "          [--target SYM] [--threshold X] [--shares N]\n"
+                 "          [--lookahead MSGS] [--target SYM] [--threshold X] [--shares N]\n"
                  "          [--max-order N] [--max-pos N] [--mid]\n",
                  argv0);
     std::exit(2);
@@ -67,17 +68,19 @@ int main(int argc, char** argv) {
     std::string path = argv[1];
     uint64_t limit = ~0ull, sample = 64;
     bool threaded = false;
+    unsigned lookahead = lob::kDefaultLookahead;
     std::string target_sym;
     lob::Pipeline::Config cfg;
     for (int i = 2; i < argc; ++i) {
         auto is = [&](const char* f) { return std::strcmp(argv[i], f) == 0; };
-        if (is("--limit") && i + 1 < argc) limit = std::strtoull(argv[++i], nullptr, 10);
-        else if (is("--sample") && i + 1 < argc) sample = std::strtoull(argv[++i], nullptr, 10);
+        if (is("--limit") && i + 1 < argc) lob::cli::need_int("--limit", argv[++i], limit);
+        else if (is("--sample") && i + 1 < argc) lob::cli::need_int("--sample", argv[++i], sample);
+        else if (is("--lookahead") && i + 1 < argc) lob::cli::need_int("--lookahead", argv[++i], lookahead);
         else if (is("--target") && i + 1 < argc) target_sym = argv[++i];
-        else if (is("--threshold") && i + 1 < argc) cfg.threshold = std::strtod(argv[++i], nullptr);
-        else if (is("--shares") && i + 1 < argc) cfg.shares = uint32_t(std::strtoul(argv[++i], nullptr, 10));
-        else if (is("--max-order") && i + 1 < argc) cfg.max_order = uint32_t(std::strtoul(argv[++i], nullptr, 10));
-        else if (is("--max-pos") && i + 1 < argc) cfg.max_pos = std::strtoll(argv[++i], nullptr, 10);
+        else if (is("--threshold") && i + 1 < argc) { if (!lob::cli::parse_finite(argv[++i], cfg.threshold)) lob::cli::bad_value("--threshold", argv[i]); }
+        else if (is("--shares") && i + 1 < argc) lob::cli::need_int("--shares", argv[++i], cfg.shares);
+        else if (is("--max-order") && i + 1 < argc) lob::cli::need_int("--max-order", argv[++i], cfg.max_order);
+        else if (is("--max-pos") && i + 1 < argc) { lob::cli::need_int("--max-pos", argv[++i], cfg.max_pos); if (cfg.max_pos < 0) lob::cli::bad_value("--max-pos", argv[i]); }
         else if (is("--mid")) cfg.mid_pricing = true;
         else if (is("--threaded")) threaded = true;
         else usage(argv[0]);
@@ -103,7 +106,7 @@ int main(int argc, char** argv) {
     lob::PipeResult r =
         threaded
             ? lob::run_pipeline_file_threaded(path, feed, pipe.fills, limit, sample)
-            : lob::run_pipeline_file(path, feed, pipe.fills, limit, sample);
+            : lob::run_pipeline_file(path, feed, pipe.fills, limit, sample, lookahead);
     if (r.msgs == 0) return 1;
 
     std::printf("file            %s\n", path.c_str());
@@ -128,9 +131,8 @@ int main(int argc, char** argv) {
 
     const lob::Market& m = feed.mkt;
     std::printf("book            live orders %zu (peak %zu)  anomalies %" PRIu64
-                "/%" PRIu64 "/%" PRIu64 "\n",
-                m.live_orders(), m.stat_peak_live, m.stat_unknown_ref,
-                m.stat_over_reduce, m.stat_zombie_level);
+                "  table growths %" PRIu64 "\n",
+                m.live_orders(), m.stat_peak_live, feed.anomalies(), m.growths());
     std::printf("intents         %" PRIu64 "   rejected  size %" PRIu64
                 "  pos %" PRIu64 "  zero %" PRIu64 "\n",
                 pipe.gate.stat_intents, pipe.gate.stat_rej_size,

@@ -12,12 +12,13 @@
 #include <cstring>
 #include <string>
 
+#include "cli.hpp"
 #include "engine.hpp"
 
 static void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s <itch50-file> [--limit N] [--sample POW2] "
-                 "[--symbol SYM] [--depth K]\n",
+                 "[--lookahead MSGS] [--symbol SYM] [--depth K]\n",
                  argv0);
     std::exit(2);
 }
@@ -28,12 +29,14 @@ int main(int argc, char** argv) {
     uint64_t limit = ~0ull, sample = 64;
     std::string symbol;
     size_t depth = 10;
+    unsigned lookahead = lob::kDefaultLookahead;
     for (int i = 2; i < argc; ++i) {
         auto is = [&](const char* f) { return std::strcmp(argv[i], f) == 0; };
-        if (is("--limit") && i + 1 < argc) limit = std::strtoull(argv[++i], nullptr, 10);
-        else if (is("--sample") && i + 1 < argc) sample = std::strtoull(argv[++i], nullptr, 10);
+        if (is("--limit") && i + 1 < argc) lob::cli::need_int("--limit", argv[++i], limit);
+        else if (is("--sample") && i + 1 < argc) lob::cli::need_int("--sample", argv[++i], sample);
+        else if (is("--lookahead") && i + 1 < argc) lob::cli::need_int("--lookahead", argv[++i], lookahead);
         else if (is("--symbol") && i + 1 < argc) symbol = argv[++i];
-        else if (is("--depth") && i + 1 < argc) depth = std::strtoull(argv[++i], nullptr, 10);
+        else if (is("--depth") && i + 1 < argc) lob::cli::need_int("--depth", argv[++i], depth);
         else usage(argv[0]);
     }
     if (sample && (sample & (sample - 1)) != 0) {
@@ -42,7 +45,7 @@ int main(int argc, char** argv) {
     }
 
     lob::Feed feed;
-    lob::RunResult r = lob::run_file(path, feed, limit, sample);
+    lob::RunResult r = lob::run_file(path, feed, limit, sample, lookahead);
     if (r.msgs == 0) return 1;
 
     std::printf("file            %s\n", path.c_str());
@@ -67,8 +70,12 @@ int main(int argc, char** argv) {
     std::printf("live orders     %zu   (peak %zu)\n", m.live_orders(), m.stat_peak_live);
     std::printf("live levels     %zu\n", m.live_levels());
     std::printf("anomalies       unknown_ref %" PRIu64 "  over_reduce %" PRIu64
-                "  zombie_lvl %" PRIu64 "\n",
-                m.stat_unknown_ref, m.stat_over_reduce, m.stat_zombie_level);
+                "  zombie_lvl %" PRIu64 "  dup_ref %" PRIu64 "  bad_order %" PRIu64
+                "  malformed %" PRIu64 "\n",
+                m.stat_unknown_ref, m.stat_over_reduce, m.stat_zombie_level,
+                m.stat_dup_ref, m.stat_bad_order, feed.stat_malformed);
+    std::printf("table growths   %" PRIu64 "%s\n", m.growths(),
+                m.growths() ? "   (each one stalled the feed; raise the initial size)" : "");
 
     if (!symbol.empty()) {
         int loc = feed.locate_of(symbol);

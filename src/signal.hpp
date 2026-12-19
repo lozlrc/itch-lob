@@ -82,8 +82,9 @@ class ImbalanceNode {
 
 // Threshold rule: |imbalance| > threshold -> Buy/Sell `shares`.
 //   Aggressive: price at the opposite touch (crosses the spread -> can match)
-//   Mid:        price at midpoint (passive; never crosses the sim engine --
-//               useful for "would I have queued?" style runs)
+//   Mid:        price at midpoint, rounded AWAY from the opposite side so a
+//               one-tick spread can't turn a passive order into a crossing
+//               one; no order at all on a locked or crossed book
 // Below threshold -> no intent. Emits on every qualifying event; it has no
 // memory, so a persistently lopsided book fires it repeatedly and the risk
 // gate's position cap is what stops the bleeding. That is intentional: it
@@ -106,7 +107,9 @@ class ThresholdOrderGenerator {
         if (mode_ == Pricing::Aggressive) {
             px = action == Action::Buy ? s.ask_px : s.bid_px;
         } else {
-            px = uint32_t((uint64_t(s.bid_px) + uint64_t(s.ask_px)) / 2);
+            if (s.bid_px >= s.ask_px) return;
+            const uint64_t sum = uint64_t(s.bid_px) + uint64_t(s.ask_px);
+            px = uint32_t(action == Action::Buy ? sum / 2 : (sum + 1) / 2);
         }
         next_.on_intent(OrderIntent{s.locate, s.ts, action, px, shares_,
                                     s.imbalance});

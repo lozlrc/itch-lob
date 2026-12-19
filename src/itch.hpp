@@ -78,4 +78,21 @@ constexpr int u_price  = 31;
 constexpr int r_stock = 11;
 }  // namespace off
 
+// Shortest valid length per type the engine reads fields from; 1 for types it
+// only counts. A message shorter than this must not reach the decoder: every
+// field read below is an unchecked load at a fixed offset.
+inline constexpr uint16_t min_len(uint8_t type) {
+    switch (type) {
+        case AddOrder:     return 36;
+        case AddOrderMPID: return 40;
+        case Executed:     return 31;
+        case ExecutedPx:   return 36;
+        case Cancel:       return 23;
+        case Delete:       return 19;
+        case Replace:      return 35;
+        case StockDir:     return 39;
+        default:           return 1;
+    }
+}
+
 }  // namespace itch

@@ -27,27 +27,22 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
-#include <new>
 #include <type_traits>
 #include <utility>
 
 namespace lob {
 
 // Stride used to keep producer- and consumer-owned state off each other's
-// cache line. Apple M-series P-cores have 128-byte L1 lines (E-cores 64);
-// the destructive-interference stride must be the max across cores, and
-// over-padding on a 64-byte machine costs 64 harmless bytes, while
-// under-padding on Apple Silicon silently serializes the two threads.
-#ifdef __cpp_lib_hardware_interference_size
-inline constexpr size_t kCacheLine = std::hardware_destructive_interference_size;
-#else
+// cache line. Deliberately NOT std::hardware_destructive_interference_size:
+// Apple clang 17 reports 64 for arm64 while the hardware line is 128
+// (sysctl hw.cachelinesize), which put both indices on one line. 128 also
+// covers x86, where the adjacent-line prefetcher pulls 64-byte lines in pairs.
 inline constexpr size_t kCacheLine = 128;
-#endif
 
 // ---- reference implementation: everything seq_cst -------------------------
 template <class T, size_t N>
 class SpscRingSeqCst {
-    static_assert(N > 0 && (N & (N - 1)) == 0, "capacity must be a power of two");
+    static_assert(N > 1 && (N & (N - 1)) == 0, "capacity must be a power of two");
     static_assert(std::is_default_constructible_v<T>);
 
   public:
@@ -94,7 +89,7 @@ class SpscRingSeqCst {
 // stays hot in its own L1 line.
 template <class T, size_t N>
 class SpscRing {
-    static_assert(N > 0 && (N & (N - 1)) == 0, "capacity must be a power of two");
+    static_assert(N > 1 && (N & (N - 1)) == 0, "capacity must be a power of two");
     static_assert(std::is_default_constructible_v<T>);
 
   public:

@@ -60,6 +60,11 @@ static std::vector<uint8_t> msg_D(uint64_t ref, uint16_t locate, uint64_t ts = 0
 }
 
 // ---- imbalance node ---------------------------------------------------------
+template <class F>
+static void push(F& feed, const std::vector<uint8_t>& m) {
+    feed.handle(m.data(), m.size());
+}
+
 static void test_imbalance() {
     lob::Market mkt;
     SignalCollector out;
@@ -123,6 +128,14 @@ static void test_threshold() {
         lob::ThresholdOrderGenerator<IntentCollector>::Pricing::Mid);
     mid.on_signal(sig(0.5));
     assert(mid_out.got.size() == 1 && mid_out.got[0].price == 1500500);
+    // one-tick spread: the midpoint must not round onto the opposite touch
+    mid.on_signal(lob::Signal{42, 1, -0.8, 100, 101, 50, 500});
+    mid.on_signal(lob::Signal{42, 1, 0.8, 100, 101, 500, 50});
+    assert(mid_out.got.size() == 3);
+    assert(mid_out.got[1].action == Action::Sell && mid_out.got[1].price == 101);
+    assert(mid_out.got[2].action == Action::Buy && mid_out.got[2].price == 100);
+    mid.on_signal(lob::Signal{42, 1, 0.8, 100, 100, 500, 50});  // locked: no order
+    assert(mid_out.got.size() == 3);
     std::puts("threshold .......... ok");
 }
 
@@ -265,12 +278,12 @@ static void test_full_chain() {
         feed.set_listener(chain.node);
 
         // ts=10: bid 100 / ask 100 -> imbalance 0, no intent
-        feed.handle(msg_A(1, 42, 'B', 100, 1500000, 10).data());
-        feed.handle(msg_A(10, 42, 'S', 100, 1500500, 10).data());
+        push(feed, msg_A(1, 42, 'B', 100, 1500000, 10));
+        push(feed, msg_A(10, 42, 'S', 100, 1500500, 10));
         assert(chain.gate.stat_intents == 0);
 
         // ts=20: +400 bid -> imb (500-100)/600 = +0.667 -> BUY 25 @ ask, fills
-        feed.handle(msg_A(2, 42, 'B', 400, 1500000, 20).data());
+        push(feed, msg_A(2, 42, 'B', 400, 1500000, 20));
         assert(chain.fills.got.size() == 1);
         assert(chain.fills.got[0].action == Action::Buy);
         assert(chain.fills.got[0].price == 1500500);
@@ -279,7 +292,7 @@ static void test_full_chain() {
         assert(chain.fills.book.net(42) == 25);
 
         // ts=30: +600 ask -> imb (500-700)/1200 = -0.167, deadband, nothing new
-        feed.handle(msg_A(11, 42, 'S', 600, 1500500, 30).data());
+        push(feed, msg_A(11, 42, 'S', 600, 1500500, 30));
         assert(chain.fills.got.size() == 1);
         assert(chain.gate.stat_intents == 1);
 
@@ -293,19 +306,19 @@ static void test_full_chain() {
         Chain chain(feed.mkt, 40);
         feed.set_listener(chain.node);
 
-        feed.handle(msg_A(1, 42, 'B', 100, 1500000, 10).data());
-        feed.handle(msg_A(10, 42, 'S', 100, 1500500, 10).data());
-        feed.handle(msg_A(2, 42, 'B', 400, 1500000, 20).data());  // BUY fills
-        feed.handle(msg_A(3, 42, 'B', 100, 1500000, 30).data());  // BUY rejected
+        push(feed, msg_A(1, 42, 'B', 100, 1500000, 10));
+        push(feed, msg_A(10, 42, 'S', 100, 1500500, 10));
+        push(feed, msg_A(2, 42, 'B', 400, 1500000, 20));  // BUY fills
+        push(feed, msg_A(3, 42, 'B', 100, 1500000, 30));  // BUY rejected
         assert(chain.fills.got.size() == 1);
         assert(chain.gate.stat_rej_pos == 1);
         assert(chain.fills.book.net(42) == 25);
 
         // deleting the big bid flips imbalance negative: SELL passes (reduces)
-        feed.handle(msg_D(2, 42, 40).data());
-        feed.handle(msg_D(3, 42, 41).data());
+        push(feed, msg_D(2, 42, 40));
+        push(feed, msg_D(3, 42, 41));
         // book now bid 100 / ask 100 -> imb 0 after deletes; add asks to tip it
-        feed.handle(msg_A(12, 42, 'S', 400, 1500500, 50).data());
+        push(feed, msg_A(12, 42, 'S', 400, 1500500, 50));
         assert(chain.fills.got.size() == 2);
         assert(chain.fills.got[1].action == Action::Sell);
         assert(chain.fills.book.net(42) == 0);

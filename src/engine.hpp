@@ -65,18 +65,58 @@ class Feed {
     // constructed after the feed. Bind it here before replaying.
     void set_listener(Listener& l) { listener_ = &l; }
 
-    inline void handle(const uint8_t* m) {
+    // Touch the hash slots a message WILL need, without applying it. The book
+    // is bound by cache misses on these tables, so starting the loads a few
+    // messages early is worth more than any change to the code that uses them.
+    inline void prefetch(const uint8_t* m, size_t len) const {
         using namespace itch;
+        if (len == 0 || len < min_len(m[0])) return;
+        switch (m[0]) {
+            case AddOrder:
+            case AddOrderMPID:
+                mkt.prefetch_order(be64(m + off::a_ref));
+                mkt.prefetch_level(be16(m + off::locate),
+                                   m[off::a_side] == 'B' ? 0 : 1, be32(m + off::a_price));
+                break;
+            case Executed:
+            case ExecutedPx:
+            case Cancel:
+            case Delete:
+                mkt.prefetch_order(be64(m + off::e_ref));
+                break;
+            case Replace:
+                mkt.prefetch_order(be64(m + off::u_orig));
+                mkt.prefetch_order(be64(m + off::u_new));
+                break;
+            default:
+                break;
+        }
+    }
+
+    // Apply one message of `len` bytes. Messages too short for their type are
+    // counted and skipped, so nothing past m[len - 1] is ever read.
+    inline void handle(const uint8_t* m, size_t len) {
+        using namespace itch;
+        if (len == 0 || len < min_len(m[0])) [[unlikely]] {
+            ++stat_malformed;
+            return;
+        }
         const uint8_t t = m[0];
         ++cnt[t];
         switch (t) {
             case AddOrder:
-            case AddOrderMPID:
-                mkt.add(be64(m + off::a_ref), be16(m + off::locate),
-                        m[off::a_side] == 'B' ? 0 : 1, be32(m + off::a_shares),
-                        be32(m + off::a_price));
-                hook(m);
+            case AddOrderMPID: {
+                const uint8_t side = m[off::a_side];
+                if (side != 'B' && side != 'S') [[unlikely]] {
+                    ++mkt.stat_bad_order;
+                    break;
+                }
+                if (mkt.add(be64(m + off::a_ref), be16(m + off::locate),
+                            side == 'B' ? 0 : 1, be32(m + off::a_shares),
+                            be32(m + off::a_price)))
+                    hook(m);
                 break;
+            }
             case Executed:
             case ExecutedPx:  // prints at another price; BOOK impact is identical
             case Cancel:
@@ -111,8 +151,12 @@ class Feed {
     }
     const std::string& sym_of(uint16_t loc) const { return loc2sym_[loc]; }
 
+    // Everything wrong with the input or the book. 0 on a clean day.
+    uint64_t anomalies() const { return stat_malformed + mkt.anomalies(); }
+
     Market mkt;
     uint64_t cnt[256] = {};
+    uint64_t stat_malformed = 0;
 
   private:
     inline void hook(const uint8_t* m) {
@@ -127,6 +171,33 @@ class Feed {
     std::unordered_map<std::string, uint16_t> sym2loc_;
     Listener* listener_ = nullptr;
 };
+
+// Walks the same framing as the replay loop, a fixed number of messages in
+// front of it, issuing prefetches. A live handler can only look as far ahead
+// as the packet in hand (MoldUDP64 carries several messages per packet), so
+// the gain measured on a file is the upper end of what a live feed would see.
+template <class F>
+class Lookahead {
+  public:
+    Lookahead(const F& feed, const uint8_t* p, const uint8_t* end, unsigned depth)
+        : feed_(feed), p_(p), end_(end), on_(depth > 0) {
+        for (unsigned i = 0; i < depth; ++i) step();
+    }
+    inline void step() {
+        if (!on_ || end_ - p_ < 2) return;
+        const uint16_t len = itch::be16(p_);
+        if (end_ - p_ - 2 < len) { on_ = false; return; }
+        feed_.prefetch(p_ + 2, len);
+        p_ += 2 + len;
+    }
+
+  private:
+    const F& feed_;
+    const uint8_t* p_;
+    const uint8_t* end_;
+    bool on_;
+};
+inline constexpr unsigned kDefaultLookahead = 8;
 
 struct RunResult {
     uint64_t msgs = 0;
@@ -147,7 +218,8 @@ struct RunResult {
 // sample_every must be a power of two (0 disables sampling).
 template <class F>
 inline RunResult run_file(const std::string& path, F& feed, uint64_t limit,
-                          uint64_t sample_every) {
+                          uint64_t sample_every,
+                          unsigned lookahead = kDefaultLookahead) {
     RunResult r;
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { std::perror("open"); return r; }
@@ -166,20 +238,23 @@ inline RunResult run_file(const std::string& path, F& feed, uint64_t limit,
     if (sample_every) r.lat_ns.reserve(limit == ~0ull ? (1u << 23) : limit / sample_every + 1);
 
     const uint64_t t_start = now_ns();
-    while (p + 2 <= end && r.msgs < limit) {
+    Lookahead<F> ahead(feed, p, end, lookahead);
+    while (end - p >= 2 && r.msgs < limit) {
+        ahead.step();
         const uint16_t len = itch::be16(p);
+        if (end - p - 2 < len) { r.truncated = true; break; }
         p += 2;
-        if (p + len > end) { r.truncated = true; break; }
         if (sample_every && (r.msgs & mask) == 0) {
             const uint64_t t0 = now_ns();
-            feed.handle(p);
+            feed.handle(p, len);
             r.lat_ns.push_back(uint32_t(now_ns() - t0));
         } else {
-            feed.handle(p);
+            feed.handle(p, len);
         }
         p += len;
         ++r.msgs;
     }
+    if (r.msgs < limit && p != end) r.truncated = true;  // half a length prefix
     r.wall_s = double(now_ns() - t_start) / 1e9;
     r.bytes = uint64_t(p - static_cast<const uint8_t*>(base));
     ::munmap(base, size);

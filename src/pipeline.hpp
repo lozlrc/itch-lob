@@ -57,6 +57,11 @@ struct Pipeline {
     Gen gen;
     Node node;
 
+    // The stages hold references to each other, so a copy would keep feeding
+    // the ORIGINAL's engine and fill book.
+    Pipeline(const Pipeline&) = delete;
+    Pipeline& operator=(const Pipeline&) = delete;
+
     Pipeline(const Market& mkt, const Config& c)
         : engine(mkt, fills),
           gate({c.max_order, c.max_pos}, fills, engine),
@@ -107,7 +112,8 @@ inline Mapped map_file(const std::string& path) {
 // sample_every must be a power of two (0 disables latency sampling).
 inline PipeResult run_pipeline_file(const std::string& path, PipelineFeed& feed,
                                     const FillBook& fills, uint64_t limit,
-                                    uint64_t sample_every) {
+                                    uint64_t sample_every,
+                                    unsigned lookahead = kDefaultLookahead) {
     PipeResult r;
     auto m = detail::map_file(path);
     if (!m.base) return r;
@@ -116,23 +122,26 @@ inline PipeResult run_pipeline_file(const std::string& path, PipelineFeed& feed,
     const uint64_t mask = sample_every ? sample_every - 1 : ~0ull;
 
     const uint64_t t_start = now_ns();
-    while (p + 2 <= end && r.msgs < limit) {
+    Lookahead<PipelineFeed> ahead(feed, p, end, lookahead);
+    while (end - p >= 2 && r.msgs < limit) {
+        ahead.step();
         const uint16_t len = itch::be16(p);
+        if (end - p - 2 < len) { r.truncated = true; break; }
         p += 2;
-        if (p + len > end) { r.truncated = true; break; }
         if (sample_every && (r.msgs & mask) == 0) {
             const uint64_t fills_before = fills.stat_fills;
             const uint64_t t0 = now_ns();
-            feed.handle(p);
+            feed.handle(p, len);
             const uint64_t dt = now_ns() - t0;
             r.lat.record(dt);
             if (fills.stat_fills > fills_before) r.lat_fill.record(dt);
         } else {
-            feed.handle(p);
+            feed.handle(p, len);
         }
         p += len;
         ++r.msgs;
     }
+    if (r.msgs < limit && p != end) r.truncated = true;
     r.wall_s = double(now_ns() - t_start) / 1e9;
     r.bytes = uint64_t(p - m.base);
     ::munmap(const_cast<uint8_t*>(m.base), m.size);
@@ -174,14 +183,14 @@ inline PipeResult run_pipeline_file_threaded(const std::string& path,
                 if (s.t_push) {
                     const uint64_t fills_before = fills.stat_fills;
                     const uint64_t t0 = now_ns();
-                    feed.handle(s.bytes);
+                    feed.handle(s.bytes, s.len);
                     const uint64_t t1 = now_ns();
                     r.lat.record(t1 - t0);
                     r.lat_e2e.record(t1 - s.t_push);
                     if (fills.stat_fills > fills_before)
                         r.lat_fill.record(t1 - t0);
                 } else {
-                    feed.handle(s.bytes);
+                    feed.handle(s.bytes, s.len);
                 }
             } else if (done.load(std::memory_order_acquire)) {
                 if (ring->was_empty()) break;
@@ -192,17 +201,21 @@ inline PipeResult run_pipeline_file_threaded(const std::string& path,
     const uint8_t* p = m.base;
     const uint8_t* end = p + m.size;
     MsgSlot s;
-    while (p + 2 <= end && r.msgs < limit) {
+    while (end - p >= 2 && r.msgs < limit) {
         const uint16_t len = itch::be16(p);
+        if (end - p - 2 < len) { r.truncated = true; break; }
         p += 2;
-        if (p + len > end || len > sizeof(s.bytes)) { r.truncated = true; break; }
-        std::memcpy(s.bytes, p, len);
-        s.len = len;
+        // No ITCH 5.0 message is longer than 50 bytes. An oversized one is
+        // counted by type like the single-threaded path does; the tail that
+        // doesn't fit the slot holds no field the engine reads.
+        s.len = len < sizeof(s.bytes) ? len : uint16_t(sizeof(s.bytes));
+        std::memcpy(s.bytes, p, s.len);
         s.t_push = (sample_every && (r.msgs & mask) == 0) ? now_ns() : 0;
         while (!ring->try_push(s)) {}  // spin; consumer is the bottleneck
         p += len;
         ++r.msgs;
     }
+    if (r.msgs < limit && p != end) r.truncated = true;
     done.store(true, std::memory_order_release);
     consumer.join();
     r.wall_s = double(now_ns() - t_start) / 1e9;
