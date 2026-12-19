@@ -46,12 +46,14 @@ struct SimConfig {
     uint64_t markout_ns = 1'000'000'000;
 };
 
-struct FillReport {
+struct ExchangeReport {
+    enum class Kind : uint8_t { Filled, Accepted, Canceled, Rejected };
     uint64_t ts, id;
     uint32_t price, shares;
     uint32_t left;      // shares still working
     uint8_t side;       // 0 = we bought, 1 = we sold
     bool maker;
+    Kind kind = Kind::Filled;
 };
 
 // Cash and position in exact integer ticks.
@@ -65,7 +67,8 @@ struct Account {
 
 // One strategy trading one symbol under one set of assumptions. Strategy needs:
 //   on_book(Sim&, const Top&, ts)   after each change to its symbol's book
-//   on_fill(Sim&, const FillReport&, ts)
+//   on_fill(Sim&, const ExchangeReport&, ts)
+//   on_ack(Sim&, const ExchangeReport&, ts)   optional: accepts, cancels, rejects
 template <class Strategy>
 class SymbolSim {
   public:
@@ -89,13 +92,16 @@ class SymbolSim {
             const uint64_t b = to_us_.empty() ? kNever : to_us_.front().ts + cfg_.ack_ns;
             if (std::min(a, b) > ts) break;
             if (b <= a) {
-                const FillReport r = to_us_.front();
+                const ExchangeReport r = to_us_.front();
                 to_us_.pop_front();
-                strategy_.on_fill(*this, r, b);
+                if (r.kind == ExchangeReport::Kind::Filled)
+                    strategy_.on_fill(*this, r, b);
+                else if constexpr (requires { strategy_.on_ack(*this, r, b); })
+                    strategy_.on_ack(*this, r, b);
             } else {
                 const Wire w = to_exchange_.front();
                 to_exchange_.pop_front();
-                w.cancel ? exchange_cancel(w.id) : exchange_new(mkt, w);
+                w.cancel ? exchange_cancel(w.id, w.at) : exchange_new(mkt, w);
             }
         }
         while (!markouts_.empty() && markouts_.front().due <= ts) {
@@ -175,7 +181,13 @@ class SymbolSim {
     static bool worse(uint8_t side, uint32_t a, uint32_t b) { return side == 0 ? a < b : a > b; }
 
     void exchange_new(const Market& mkt, const Wire& w) {
-        if (!trading_) { ++rejected_; return; }
+        using K = ExchangeReport::Kind;
+        if (!trading_) {
+            ++rejected_;
+            to_us_.push_back({w.at, w.id, w.price, 0, 0, w.side, false, K::Rejected});
+            return;
+        }
+        to_us_.push_back({w.at, w.id, w.price, w.shares, w.shares, w.side, false, K::Accepted});
         uint32_t left = w.shares;
         // Take displayed liquidity level by level, up to the limit price.
         const uint8_t opp = w.side ^ 1;
@@ -186,17 +198,22 @@ class SymbolSim {
             book_fill(w.id, w.side, px, got, left, false, w.at);
             return true;
         });
+        if (left && w.ioc)
+            to_us_.push_back({w.at, w.id, w.price, left, 0, w.side, false, K::Canceled});
         if (left == 0 || w.ioc) return;
         working_.push_back({w.id, mkt.qty_at(locate_, w.side, w.price), w.price, left,
                             mkt.next_seq(), w.side});
     }
-    void exchange_cancel(uint64_t id) {
+    void exchange_cancel(uint64_t id, uint64_t ts) {
         for (size_t i = 0; i < working_.size(); ++i)
             if (working_[i].id == id) {
+                const Working& w = working_[i];
+                to_us_.push_back({ts, id, w.price, w.left, 0, w.side, false,
+                                  ExchangeReport::Kind::Canceled});
                 working_.erase(working_.begin() + long(i));
                 return;
             }
-        ++late_cancels_;  // already filled, or never rested
+        ++late_cancels_;  // already gone; a real exchange stays silent too
     }
     // Apply a fill of `got` to working order i; returns the next index to visit.
     size_t settle(size_t i, uint32_t got, uint64_t ts) {
@@ -226,7 +243,7 @@ class SymbolSim {
     bool trading_ = true;
     uint64_t last_id_ = 0, rejected_ = 0, late_cancels_ = 0;
     std::deque<Wire> to_exchange_;
-    std::deque<FillReport> to_us_;
+    std::deque<ExchangeReport> to_us_;
     std::vector<Working> working_;
     std::deque<Markout> markouts_;
     Account acct_;
@@ -260,6 +277,10 @@ class SimFarm {
     }
     void on_trading_state(uint16_t locate, bool trading) {
         for (auto* s : by_locate_[locate]) s->on_trading_state(trading);
+    }
+    // After the last message: let everything still in flight land.
+    void finish(const Market& mkt) {
+        for (auto& s : sims_) s->on_clock(mkt, ~0ull - 1);
     }
     const std::vector<std::unique_ptr<SymbolSim<Strategy>>>& sims() const { return sims_; }
 

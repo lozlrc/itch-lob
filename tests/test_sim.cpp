@@ -12,10 +12,10 @@
 using namespace lob;
 
 struct Script {  // a strategy that does nothing on its own and records fills
-    std::vector<FillReport> got;
+    std::vector<ExchangeReport> got;
     std::vector<uint64_t> at;
     template <class S> void on_book(S&, const Top&, uint64_t) {}
-    template <class S> void on_fill(S&, const FillReport& r, uint64_t ts) { got.push_back(r); at.push_back(ts); }
+    template <class S> void on_fill(S&, const ExchangeReport& r, uint64_t ts) { got.push_back(r); at.push_back(ts); }
 };
 constexpr uint16_t L = 5;
 

@@ -37,7 +37,7 @@ class QuoteMaker {
     }
 
     template <class Sim>
-    void on_fill(Sim&, const FillReport& r, uint64_t) {
+    void on_fill(Sim&, const ExchangeReport& r, uint64_t) {
         pos_ += r.side == 0 ? int64_t(r.shares) : -int64_t(r.shares);
         for (Quote& q : quote_)
             if (q.id == r.id && r.left == 0) q = {};
@@ -53,7 +53,9 @@ class QuoteMaker {
         Quote& q = quote_[side];
         if (q.price == want) return;
         if (q.id) sim.cancel(q.id, ts);
-        q = want ? Quote{sim.send(side, want, cfg_.size, false, ts), want} : Quote{};
+        q = {};
+        if (want)
+            if (const uint64_t id = sim.send(side, want, cfg_.size, false, ts)) q = {id, want};
     }
     template <class Sim>
     void wind_down(Sim& sim, const Top& t, uint64_t ts) {
