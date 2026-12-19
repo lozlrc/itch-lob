@@ -34,8 +34,9 @@ scripts/fetch_sample.sh 07302019          # one real day (~3.4 GB gz -> 8.1 GB)
 
 ## Results
 
-Apple M2 Pro laptop, Apple clang 17, `-O3`, no core pinning, file in the page
-cache. Real day: NASDAQ, 07/30/2019.
+These measurements used the earlier memory-mapped replay with a separate
+price-level hash table. Apple M2 Pro laptop, Apple clang 17, `-O3`, no core
+pinning, file in the page cache. Real day: NASDAQ, 07/30/2019.
 
 ### The book
 
@@ -44,7 +45,7 @@ Full day, four interleaved runs of each build:
 | build | throughput | p50 | p99 | p99.9 | worst sampled |
 |---|---:|---:|---:|---:|---:|
 | before | 7.2 to 8.0 M msgs/s | 83 ns | 500 to 542 ns | 1.3 to 2.0 µs | 3 to 35 ms |
-| **now** | **8.6 to 9.5 M msgs/s** | **42 ns** | **375 ns** | **0.54 to 0.63 µs** | **15 to 82 µs** |
+| **with prefetch** | **8.6 to 9.5 M msgs/s** | **42 ns** | **375 ns** | **0.54 to 0.63 µs** | **15 to 82 µs** |
 
 The day ends with 0 live orders and 0 anomalies, from a peak of 1.96M live
 orders. Three changes got it here, each found by measuring:
@@ -58,9 +59,9 @@ orders. Three changes got it here, each found by measuring:
    lookup in a table of millions of orders, so the book waits on memory. The
    handler now starts loading the slots for the next 8 messages early. On a file
    it can always see 8 ahead. Live, it only sees what's in the packet it has.
-3. **No table growth during the day.** The price-level table used to double in
-   mid-session, which stopped everything for about 9 ms, once. It's now sized up
-   front, and `table growths` is printed so it can't hide again.
+3. **No table growth during the day.** The old price-level table doubled in
+   mid-session, which stopped everything for about 9 ms, once. Sizing it up
+   front removed that pause. The current book has dropped that table entirely.
 
 Latency is sampled on 1 message in 64 and includes about 2 clock reads. The
 clock ticks every 41.7 ns, so "42 ns" means "one tick or less". The prefetch
@@ -118,11 +119,12 @@ line is 128, so both shared one.
 ## How it works
 
 **Book** ([book.hpp](src/book.hpp), [flat_hash.hpp](src/flat_hash.hpp)). ITCH
-executes, cancels and deletes carry only an order number: no price, side or
-symbol. So the center of the book is a hash table from order number to a 16-byte
-record that knows its price level. It uses open addressing with backward-shift
-deletion, so there are no tombstones to slow it down over a day. Adds and
-removals at an existing price never touch a sorted structure.
+executes, cancels and deletes carry a stock locate and an order number. A hash
+table maps that number to a 16-byte record with the side and price-level index.
+Backward-shift deletion keeps the table free of tombstones. Each symbol's sorted
+side vectors are the only price index. Adds and removals of empty levels search
+from the best price first, then use binary search for deeper prices. Reducing
+an order on a surviving level needs no price search.
 
 **Feed handler** ([engine.hpp](src/engine.hpp), [itch.hpp](src/itch.hpp)).
 Fields are read with fixed offsets and `memcpy`, after one length check per

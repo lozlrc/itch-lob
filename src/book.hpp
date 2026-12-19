@@ -1,19 +1,6 @@
-// Limit order book, order-map-centric.
-//
-// The load-bearing observation about ITCH: Execute/Cancel/Delete/Replace carry
-// ONLY an order reference -- no price, no side, no symbol. So the hot path is
-// a lookup in the order table, and if each order remembers its price LEVEL,
-// then executes/cancels/deletes never touch any sorted structure at all:
-//
-//   E/C/X/D/U : FlatMap lookup -> bump level qty in place          O(1)
-//   A/F       : FlatMap lookup of (locate,side,price) -> level     O(1);
-//               only a NEW level touches the sorted per-side vector
-//   level dies: erase from sorted per-side vector (short memmove)
-//
-// The sorted structure is therefore a cold-path index used for ordering /
-// best-price queries only — and after profiling a real day it is a sorted
-// VECTOR, not a tree (see Book below). This is the standard shape of
-// production feed handlers: hash-table-bound, not tree-bound.
+// Orders point to stable indices in a shared pool. A sorted vector for each
+// symbol and side is the only price index. Updates to existing orders skip
+// the search unless the last order at that price leaves.
 #pragma once
 
 #include <algorithm>
@@ -57,12 +44,20 @@ struct Book {
     Side asks;  // descending price -> best ask  = back()
 };
 
-inline Side::iterator side_find(Side& v, uint32_t px, bool ascending) {
-    return ascending
-        ? std::lower_bound(v.begin(), v.end(), px,
-                           [](const auto& a, uint32_t p) { return a.first < p; })
-        : std::lower_bound(v.begin(), v.end(), px,
-                           [](const auto& a, uint32_t p) { return a.first > p; });
+// Most changes are close to the best price. Check a short suffix first,
+// then binary-search the rest so deep prices still cost O(log n) to find.
+inline Side::const_iterator side_find(const Side& v, uint32_t px, bool ascending) {
+    auto before = [ascending](const auto& level, uint32_t p) {
+        return ascending ? level.first < p : level.first > p;
+    };
+    auto end = v.end();
+    for (unsigned i = 0; i < 8 && end != v.begin(); ++i) {
+        const auto last = end - 1;
+        if (before(*last, px)) return end;
+        if (last->first == px) return last;
+        end = last;
+    }
+    return std::lower_bound(v.begin(), end, px, before);
 }
 
 struct Top {
@@ -72,12 +67,9 @@ struct Top {
 
 class Market {
   public:
-    // Table sizes are powers of two, chosen so a full NASDAQ day never grows
-    // them mid-session (stat: growths()). 07/30/2019 peaks at 1.96M live
-    // orders and crosses 734K live levels, which is where a 2^20 level table
-    // used to stop the engine for ~9 ms. Pass larger values for busier days.
+    // Reserve the order table and level pool before replay.
     explicit Market(size_t orders_pow2 = 22, size_t levels_pow2 = 21)
-        : orders_(orders_pow2), lvlmap_(levels_pow2) {
+        : orders_(orders_pow2) {
         books_.resize(1 << 16);
         levels_.reserve(size_t(1) << levels_pow2);
         free_.reserve(size_t(1) << levels_pow2);
@@ -96,16 +88,15 @@ class Market {
         }
         Order* slot = orders_.insert_new(ref);
         if (!slot) [[unlikely]] { ++stat_dup_ref; return false; }
-        uint64_t lk = lvlkey(locate, side, price);
+        Book& b = books_[locate];
+        Side& v = side == 0 ? b.bids : b.asks;
+        const auto pos = side_find(v, price, side == 0);
         uint32_t li;
-        if (uint32_t* p = lvlmap_.find(lk)) {
-            li = *p;
+        if (pos != v.end() && pos->first == price) {
+            li = pos->second;
         } else {
             li = alloc_level(price);
-            lvlmap_.insert(lk, li);
-            Book& b = books_[locate];
-            Side& v = side == 0 ? b.bids : b.asks;
-            v.insert(side_find(v, price, side == 0), {price, li});
+            v.insert(pos, {price, li});
         }
         Level& L = levels_[li];
         L.qty += shares;
@@ -184,20 +175,20 @@ class Market {
     uint32_t next_seq() const { return next_seq_; }
     // Displayed shares at one exact price (0 if there is no such level).
     uint64_t qty_at(uint16_t locate, uint8_t side, uint32_t price) const {
-        const uint32_t* li = lvlmap_.find(lvlkey(locate, side, price));
-        return li ? levels_[*li].qty : 0;
+        const Book& b = books_[locate];
+        const Side& v = side == 0 ? b.bids : b.asks;
+        const auto pos = side_find(v, price, side == 0);
+        return pos != v.end() && pos->first == price ? levels_[pos->second].qty : 0;
     }
 
     void prefetch_order(uint64_t ref) const { orders_.prefetch(ref); }
-    void prefetch_level(uint16_t locate, uint8_t side, uint32_t price) const {
-        lvlmap_.prefetch(lvlkey(locate, side, price));
-    }
+    void prefetch_book(uint16_t locate) const { __builtin_prefetch(&books_[locate]); }
 
     size_t live_orders() const { return orders_.size(); }
     size_t live_levels() const { return levels_.size() - free_.size(); }
 
     // Table growths since construction; anything but 0 was a latency stall.
-    uint64_t growths() const { return orders_.growths() + lvlmap_.growths(); }
+    uint64_t growths() const { return orders_.growths(); }
     // Every way the feed and the book can disagree, in one number.
     uint64_t anomalies() const {
         return stat_unknown_ref + stat_over_reduce + stat_zombie_level +
@@ -211,12 +202,6 @@ class Market {
     size_t stat_peak_live = 0;
 
   private:
-    static inline uint64_t lvlkey(uint16_t locate, uint8_t side, uint32_t price) {
-        return (uint64_t(locate) << 41) | (uint64_t(side) << 40) | uint64_t(price) << 1 | 1;
-        // <<1|1 keeps the key nonzero even for price 0 / locate 0 (key 0 is
-        // the FlatMap empty sentinel).
-    }
-
     uint32_t alloc_level(uint32_t price) {
         uint32_t li;
         if (!free_.empty()) { li = free_.back(); free_.pop_back(); }
@@ -243,7 +228,6 @@ class Market {
         Book& b = books_[locate];
         Side& v = side == 0 ? b.bids : b.asks;
         v.erase(side_find(v, price, side == 0));
-        lvlmap_.erase(lvlkey(locate, side, price));
         free_.push_back(li);
     }
 
@@ -252,7 +236,6 @@ class Market {
     std::vector<uint32_t> free_;
     uint32_t next_seq_ = 1;
     FlatMap<Order> orders_;
-    FlatMap<uint32_t> lvlmap_;
 };
 
 }  // namespace lob

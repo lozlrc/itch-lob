@@ -95,9 +95,8 @@ class Feed {
     // constructed after the feed. Bind it here before replaying.
     void set_listener(Listener& l) { listener_ = &l; }
 
-    // Touch the hash slots a message WILL need, without applying it. The book
-    // is bound by cache misses on these tables, so starting the loads a few
-    // messages early is worth more than any change to the code that uses them.
+    // Warm the order slots and, for adds, the symbol's side vectors.
+    // This only touches memory. The handler still applies events in order.
     inline void prefetch(const uint8_t* m, size_t len) const {
         using namespace itch;
         if (len == 0 || len < min_len(m[0])) return;
@@ -105,8 +104,7 @@ class Feed {
             case AddOrder:
             case AddOrderMPID:
                 mkt.prefetch_order(be64(m + off::a_ref));
-                mkt.prefetch_level(be16(m + off::locate),
-                                   m[off::a_side] == 'B' ? 0 : 1, be32(m + off::a_price));
+                mkt.prefetch_book(be16(m + off::locate));
                 break;
             case Executed:
             case ExecutedPx:
