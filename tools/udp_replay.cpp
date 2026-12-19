@@ -1,7 +1,7 @@
 // udp_replay -- the whole system over a network that loses packets.
 //
 //   ./udp_replay data/07302019.NASDAQ_ITCH50 [--limit 20000000] [--loss 1.0]
-//                [--reorder 1.0] [--symbols INTC,CSCO]
+//                [--reorder 1.0] [--symbols INTC,CSCO] [--pull-quotes]
 //
 //   sender ---- line A ---+
 //          ---- line B ---+--> Receiver -> book -> market maker -> order manager
@@ -10,6 +10,10 @@
 // Both lines lose and reorder packets at random, independently. The same
 // capture is then replayed straight from the file, and the two runs must end
 // with the same book, the same trades and the same P&L to the last tick.
+//
+// --pull-quotes trades the way a live system must: when a hole stays open or the
+// line goes quiet, every order is pulled until the feed is whole. That depends on
+// real time, so then only the book has to match, not the trades.
 //
 // Unicast loopback, not multicast. The sender waits when it gets too far ahead
 // of the receiver, which a real exchange would not do; without that this would
@@ -122,10 +126,12 @@ void print_accounts(const char* label, const SimFarm<S>& farm, const Market& m) 
 int main(int argc, char** argv) {
     uint64_t limit = 20'000'000;
     double loss = 1.0, reorder = 1.0;
+    bool pull = false;
     std::string symbols = "INTC,CSCO,MU";
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <itch50-file> [--limit N] [--loss PCT] [--reorder PCT] [--symbols A,B]\n", argv[0]); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <itch50-file> [--limit N] [--loss PCT] [--reorder PCT] [--symbols A,B] [--pull-quotes]\n", argv[0]); return 2; }
     for (int i = 2; i < argc; ++i) {
         const std::string f = argv[i];
+        if (f == "--pull-quotes") { pull = true; continue; }
         if (i + 1 >= argc) cli::bad_value(f.c_str(), "");
         if (f == "--limit") cli::need_int("--limit", argv[++i], limit);
         else if (f == "--symbols") symbols = argv[++i];
@@ -207,7 +213,8 @@ int main(int argc, char** argv) {
     mold::Receiver rx;
     uint8_t buf[2048];
     const uint64_t t0 = now_ns();
-    uint64_t gap_ns = 0, gap_from = 0;
+    uint64_t gap_ns = 0, gap_from = 0, feed_ts = 0, pulls = 0;
+    bool stale = false;
     while (!rx.finished()) {
         pollfd f[2] = {{line[0].fd, POLLIN, 0}, {line[1].fd, POLLIN, 0}};
         ::poll(f, 2, 1);
@@ -217,11 +224,19 @@ int main(int argc, char** argv) {
                 const long n = ::recv(l.fd, buf, sizeof buf, MSG_DONTWAIT);
                 if (n < 0) continue;
                 more = true;
-                rx.on_packet(buf, size_t(n), now_ns(), [&](const uint8_t* m, size_t len) { feed.handle(m, len); });
+                rx.on_packet(buf, size_t(n), now_ns(), [&](const uint8_t* m, size_t len) {
+                    if (len >= 11) feed_ts = itch::be48(m + itch::off::timestamp);
+                    feed.handle(m, len);
+                });
             }
             const uint64_t now = now_ns();
             if (rx.gap() && !gap_from) gap_from = now;
             if (!rx.gap() && gap_from) { gap_ns += now - gap_from; gap_from = 0; }
+            if (pull && rx.stale(now) != stale) {
+                stale = !stale;
+                pulls += stale;
+                farm.on_feed_stale(stale, feed_ts);
+            }
             if (const auto r = rx.poll(now)) {
                 std::vector<uint8_t> q(mold::kHeader);
                 mold::write_header(q.data(), rx.session().c_str(), r->seq, r->count);
@@ -254,12 +269,14 @@ int main(int argc, char** argv) {
         const Account &a = farm.sims()[i]->account(), &b = direct.sims()[i]->account();
         bytes += g.bytes_out();
         orders += g.oms().sent();
+        if (pull) continue;
         same = same && a.cash == b.cash && a.fees == b.fees && a.position == b.position && a.shares == b.shares &&
                g.oms().position() == a.position && g.oms().killed() == KillReason::None;
     }
     std::printf("orders          %" PRIu64 " sent, %.1f MB of OUCH\n", orders, double(bytes) / 1e6);
     print_accounts("over UDP       ", farm, feed.mkt);
     print_accounts("from the file  ", direct, plain.mkt);
-    std::printf("%s\n", same ? "IDENTICAL: same book, same fills, same P&L" : "MISMATCH");
+    if (pull) std::printf("stale feed      quotes pulled %" PRIu64 " times\n", pulls);
+    std::printf("%s\n", !same ? "MISMATCH" : pull ? "IDENTICAL: same book" : "IDENTICAL: same book, same fills, same P&L");
     return same ? 0 : 1;
 }

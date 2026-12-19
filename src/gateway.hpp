@@ -38,12 +38,20 @@ class Gateway {
         Port<Sim> port{*this, sim};
         strategy_.on_fill(port, r, ts);
     }
+    // Pull everything now and refuse new orders until the feed is whole again.
     template <class Sim>
-    void on_ack(Sim&, const ExchangeReport& r, uint64_t) {
+    void on_feed_stale(Sim& sim, bool stale, uint64_t ts) {
+        oms_.set_stale(stale);
+        if (stale) oms_.cancel_all([&](uint64_t id) { wire_cancel(sim, id, ts); });
+    }
+    template <class Sim>
+    void on_ack(Sim& sim, const ExchangeReport& r, uint64_t ts) {
         using K = ExchangeReport::Kind;
         if (r.kind == K::Accepted) receive({'A', r.ts, r.id, r.shares, r.price, 'L'});
         if (r.kind == K::Canceled) receive({'C', r.ts, r.id, r.shares, 0, 'U'});
         if (r.kind == K::Rejected) receive({'J', r.ts, r.id, 0, 0, 'H'});
+        Port<Sim> port{*this, sim};
+        if constexpr (requires { strategy_.on_ack(port, r, ts); }) strategy_.on_ack(port, r, ts);
     }
 
     OrderManager& oms() { return oms_; }

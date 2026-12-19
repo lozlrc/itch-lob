@@ -15,6 +15,7 @@
 
 #include "cli.hpp"
 #include "engine.hpp"
+#include "gateway.hpp"
 #include "maker.hpp"
 #include "sim.hpp"
 
@@ -56,17 +57,29 @@ int main(int argc, char** argv) {
 
     const uint64_t lat = latency_us * 1000;
     using lob::FillModel;
-    struct Row { std::string name; lob::SimConfig cfg; };
+    // Every row sends its orders through the same gateway as udp_replay. The
+    // first four have the order manager's limits wide open; the last uses them.
+    lob::OmsLimits open;
+    open.max_order_shares = lob::ouch::kMaxShares;
+    open.max_position = int64_t(1) << 40;
+    open.max_open_orders = open.max_orders_per_second = open.max_rejects = ~0u;
+    open.collar_bps = 1'000'000;
+    lob::OmsLimits real;
+    real.max_order_shares = maker.size;
+    real.max_position = maker.max_position;
+    struct Row { std::string name; lob::SimConfig cfg; lob::OmsLimits limits; };
     const std::vector<Row> rows = {
-        {"always first in line, instant, no fees", {FillModel::Touch, 0, 0, 0, 0}},
-        {"+ real queue position", {FillModel::Queue, 0, 0, 0, 0}},
-        {"+ " + std::to_string(latency_us) + " us each way", {FillModel::Queue, lat, lat, 0, 0}},
-        {"+ fees and rebates", {FillModel::Queue, lat, lat, taker, rebate}},
+        {"always first in line, instant, no fees", {FillModel::Touch, 0, 0, 0, 0}, open},
+        {"+ real queue position", {FillModel::Queue, 0, 0, 0, 0}, open},
+        {"+ " + std::to_string(latency_us) + " us each way", {FillModel::Queue, lat, lat, 0, 0}, open},
+        {"+ fees and rebates", {FillModel::Queue, lat, lat, taker, rebate}, open},
+        {"+ worst-case position limit", {FillModel::Queue, lat, lat, taker, rebate}, real},
     };
-    using Farm = lob::SimFarm<lob::QuoteMaker>;
+    using Trader = lob::Gateway<lob::QuoteMaker>;
+    using Farm = lob::SimFarm<Trader>;
     Farm farm;
     for (const Row& r : rows)
-        for (const auto& s : syms) farm.add(s.second, r.cfg, lob::QuoteMaker(maker));
+        for (const auto& s : syms) farm.add(s.second, r.cfg, Trader(lob::QuoteMaker(maker), s.first, r.limits));
 
     lob::Feed<Farm> feed(farm);
     const lob::RunResult run = lob::run_file(argv[1], feed, limit, 0);
@@ -99,6 +112,19 @@ int main(int argc, char** argv) {
                           a.position ? " (open)" : "");
             per += buf;
         }
+        uint64_t stopped = 0, killed = 0;
+        int64_t peak = 0;
+        for (size_t i = k - syms.size(); i < k; ++i) {
+            const auto& sim = *farm.sims()[i];
+            const auto& oms = sim.strategy().oms();
+            stopped += oms.refused(lob::Refusal::Position);
+            killed += oms.killed() != lob::KillReason::None;
+            peak = std::max(peak, sim.peak_position());
+        }
+        char note[96];
+        std::snprintf(note, sizeof note, "   largest position %" PRId64 ", orders refused %" PRIu64 "%s",
+                      peak, stopped, killed ? ", KILL SWITCH TRIPPED" : "");
+        per += note;
         std::printf("%-40s %9" PRIu64 " %10" PRIu64 " %12.0f %10.0f %9.1f\n   %s\n",
                     r.name.c_str(), fills, shares, pnl, fees, marked ? mark / double(marked) : 0.0,
                     per.c_str());

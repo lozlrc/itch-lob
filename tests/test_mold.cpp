@@ -70,6 +70,23 @@ static void test_directed() {
     std::puts("mold directed ...... ok");
 }
 
+static void test_stale() {
+    Receiver::Config c;
+    c.stale_gap_ns = 100;
+    c.stale_quiet_ns = 5000;
+    Receiver r(c);
+    Sink s;
+    assert(!r.stale(1'000'000));                       // nothing heard yet: not started
+    push(r, s, packet(1, 2), 1000);
+    push(r, s, packet(5, 1), 1010);
+    assert(!r.stale(1100) && r.stale(1110));           // a brief hole is normal, a lasting one isn't
+    push(r, s, packet(3, 2), 1200);
+    assert(!r.stale(1200) && !r.stale(6199) && r.stale(6200));  // then silence
+    push(r, s, packet(6, 0), 6300);                    // a heartbeat is enough
+    assert(!r.stale(6300));
+    std::puts("mold stale ......... ok");
+}
+
 static void test_random() {
     uint64_t requests = 0, gaps = 0;
     for (uint64_t seed = 1; seed <= 40; ++seed) {
@@ -113,6 +130,7 @@ static void test_random() {
 
 int main() {
     test_directed();
+    test_stale();
     test_random();
     std::puts("ALL MOLD TESTS PASSED");
     return 0;

@@ -43,6 +43,15 @@ class QuoteMaker {
             if (q.id == r.id && r.left == 0) q = {};
     }
 
+    // An order that was rejected, or cancelled by someone other than us, is not
+    // a live quote. Forget it, or we'd sit there believing we are in the market.
+    template <class Sim>
+    void on_ack(Sim&, const ExchangeReport& r, uint64_t) {
+        if (r.kind == ExchangeReport::Kind::Accepted) return;
+        for (Quote& q : quote_)
+            if (q.id == r.id) q = {};
+    }
+
     int64_t position() const { return pos_; }  // as far as WE know
 
   private:
@@ -62,9 +71,13 @@ class QuoteMaker {
         quote(sim, 0, 0, ts);
         quote(sim, 1, 0, ts);
         if (ts < cfg_.flat || pos_ == 0 || ts < retry_) return;
+        // Never more than the normal order size: one order for the whole position
+        // can be bigger than the risk limit allows, and then we'd never get out.
         const bool sell = pos_ > 0;
-        sim.send(sell, sell ? t.bid_px : t.ask_px, uint32_t(sell ? pos_ : -pos_), true, ts);
-        retry_ = ts + 1'000'000'000;  // whatever is left, try again in a second
+        const int64_t left = sell ? pos_ : -pos_;
+        const uint32_t size = left < int64_t(cfg_.size) ? uint32_t(left) : cfg_.size;
+        sim.send(sell, sell ? t.bid_px : t.ask_px, size, true, ts);
+        retry_ = ts + 1'000'000'000;  // the rest, or another try, in a second
     }
 
     Config cfg_;

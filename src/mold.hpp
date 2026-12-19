@@ -48,6 +48,8 @@ class Receiver {
         uint64_t reorder_wait_ns = 200'000;  // give the other line this long
         uint64_t retry_ns = 2'000'000;       // then ask, and ask again
         uint16_t max_request = 1000;
+        uint64_t stale_gap_ns = 1'000'000;       // a hole open this long: stop quoting
+        uint64_t stale_quiet_ns = 3'000'000'000; // heartbeats come about once a second
         size_t max_held = 1 << 16;           // early packets kept while waiting
     };
     struct Stats {
@@ -62,6 +64,7 @@ class Receiver {
     template <class Deliver>
     size_t on_packet(const uint8_t* p, size_t n, uint64_t now, Deliver&& deliver) {
         ++stats_.packets;
+        heard_at_ = now;
         if (n < kHeader) { ++stats_.malformed; return 0; }
         if (session_.empty()) session_.assign(reinterpret_cast<const char*>(p), 10);
         else if (std::memcmp(session_.data(), p, 10) != 0) { ++stats_.wrong_session; return 0; }
@@ -109,6 +112,12 @@ class Receiver {
     // True while messages are known to be missing: the book is behind the
     // market and nothing should be quoted from it.
     bool gap() const { return seen_ > next_; }
+    // Should a trader act on this book? Not with a hole that isn't closing, and
+    // not if the line has gone silent, heartbeats included.
+    bool stale(uint64_t now) const {
+        if (gap() && now >= gap_since_ + cfg_.stale_gap_ns) return true;
+        return heard_at_ != 0 && now >= heard_at_ + cfg_.stale_quiet_ns;
+    }
     bool finished() const { return end_ != 0 && next_ >= end_; }
     uint64_t next_seq() const { return next_; }
     const std::string& session() const { return session_; }
@@ -145,7 +154,7 @@ class Receiver {
     uint64_t next_;                   // next sequence the book needs
     uint64_t seen_;                   // one past the highest sequence known to exist
     uint64_t end_ = 0;
-    uint64_t gap_since_ = 0, asked_at_ = 0;
+    uint64_t gap_since_ = 0, asked_at_ = 0, heard_at_ = 0;
     std::map<uint64_t, std::vector<uint8_t>> held_;  // only touched during a gap
     Stats stats_;
 };

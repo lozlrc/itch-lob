@@ -118,42 +118,40 @@ class SymbolSim {
     }
 
     void on_resting(const Resting& e) {
-        for (size_t i = 0; i < working_.size();) {
-            Working& w = working_[i];
-            if (w.side != e.side) { ++i; continue; }
-            uint32_t got = 0;
-            if (e.price == w.price) {
-                if (cfg_.fills == FillModel::Touch) {
-                    if (e.executed) got = std::min(w.left, e.shares);
-                } else if (e.seq < w.join_seq) {
+        if (cfg_.fills == FillModel::Queue)
+            for (Working& w : working_)
+                if (w.side == e.side && w.price == e.price && e.seq < w.join_seq)
                     w.ahead -= std::min<uint64_t>(w.ahead, e.shares);
-                } else if (e.executed) {
-                    got = std::min(w.left, e.shares);
-                }
-            } else if (e.executed && worse(e.side, e.price, w.price)) {
-                got = std::min(w.left, e.shares);
-            }
-            i = settle(i, got, e.ts);
-        }
+        if (!e.executed) return;
+        share_out(e.side, e.shares, e.ts, [&](const Working& w) {
+            if (w.price == e.price) return cfg_.fills == FillModel::Touch || e.seq >= w.join_seq;
+            return worse(e.side, e.price, w.price);
+        });
     }
 
     void on_added(const Added& e) {
-        for (size_t i = 0; i < working_.size();) {
-            Working& w = working_[i];
-            const bool through = w.side != e.side &&
-                (w.side == 0 ? e.price <= w.price : e.price >= w.price);
-            i = settle(i, through ? std::min(w.left, e.shares) : 0, e.ts);
-        }
+        share_out(e.side ^ 1, e.shares, e.ts, [&](const Working& w) {
+            return w.side == 0 ? e.price <= w.price : e.price >= w.price;
+        });
     }
 
     void on_book(const Market& mkt, uint64_t ts) {
         if (trading_) strategy_.on_book(*this, mkt.top(locate_), ts);
     }
     void on_trading_state(bool trading) { trading_ = trading; }
+    // The feed has lost messages or gone quiet: our book may be wrong. Goes
+    // straight to the strategy rather than waiting for a book update, because
+    // the missing thing IS the book updates.
+    void on_feed_stale(bool stale, uint64_t ts) {
+        if constexpr (requires { strategy_.on_feed_stale(*this, stale, ts); })
+            strategy_.on_feed_stale(*this, stale, ts);
+    }
 
     // ---- results ------------------------------------------------------------
     const Account& account() const { return acct_; }
     Strategy& strategy() { return strategy_; }
+    const Strategy& strategy() const { return strategy_; }
+    int64_t peak_position() const { return peak_; }  // largest |position| reached
     uint16_t locate() const { return locate_; }
     uint64_t ahead_of(uint64_t id) const {
         for (const Working& w : working_) if (w.id == id) return w.ahead;
@@ -216,20 +214,30 @@ class SymbolSim {
             }
         ++late_cancels_;  // already gone; a real exchange stays silent too
     }
-    // Apply a fill of `got` to working order i; returns the next index to visit.
-    size_t settle(size_t i, uint32_t got, uint64_t ts) {
-        if (got == 0) return i + 1;
-        Working& w = working_[i];
-        w.left -= got;
-        book_fill(w.id, w.side, w.price, got, w.left, true, ts);
-        if (w.left) return i + 1;
-        working_.erase(working_.begin() + long(i));
-        return i;
+    // One event can only trade so many shares. Hand them to our eligible orders
+    // in exchange priority: best price first, then the one that arrived first.
+    template <class Eligible>
+    void share_out(uint8_t side, uint32_t shares, uint64_t ts, Eligible eligible) {
+        while (shares) {
+            size_t best = working_.size();
+            for (size_t i = 0; i < working_.size(); ++i)
+                if (working_[i].side == side && eligible(working_[i]) &&
+                    (best == working_.size() || worse(side, working_[best].price, working_[i].price)))
+                    best = i;
+            if (best == working_.size()) return;
+            Working& w = working_[best];
+            const uint32_t got = std::min(w.left, shares);
+            shares -= got;
+            w.left -= got;
+            book_fill(w.id, side, w.price, got, w.left, true, ts);
+            if (w.left == 0) working_.erase(working_.begin() + long(best));
+        }
     }
     void book_fill(uint64_t id, uint8_t side, uint32_t px, uint32_t sh, uint32_t left,
                    bool maker, uint64_t ts) {
         const int64_t s = int64_t(sh);
         acct_.position += side == 0 ? s : -s;
+        peak_ = std::max(peak_, acct_.position < 0 ? -acct_.position : acct_.position);
         acct_.cash += (side == 0 ? -s : s) * int64_t(px);
         acct_.fees += maker ? -cfg_.maker_rebate * s : cfg_.taker_fee * s;
         acct_.shares += sh;
@@ -248,7 +256,7 @@ class SymbolSim {
     std::vector<Working> working_;
     std::deque<Markout> markouts_;
     Account acct_;
-    int64_t markout2_ = 0, markout_shares_ = 0;
+    int64_t markout2_ = 0, markout_shares_ = 0, peak_ = 0;
 };
 
 // Runs many independent sims off one pass over the feed. They can share it
@@ -278,6 +286,9 @@ class SimFarm {
     }
     void on_trading_state(uint16_t locate, bool trading) {
         for (auto* s : by_locate_[locate]) s->on_trading_state(trading);
+    }
+    void on_feed_stale(bool stale, uint64_t ts) {
+        for (auto& s : sims_) s->on_feed_stale(stale, ts);
     }
     // After the last message: let everything still in flight land.
     void finish(const Market& mkt) {

@@ -85,6 +85,47 @@ static void test_touch_vs_queue() {
     std::puts("touch vs queue ..... ok");
 }
 
+// 100 shares trade once. Two of our orders want them; only one can have them.
+static void test_shared_volume() {
+    Rig r({FillModel::Queue, 0, 0, 0, 0});
+    r.add(1, 1, 0, 50, 1000);
+    const uint64_t low = r.s.send(0, 1000, 80, false, 2), high = r.s.send(0, 1001, 80, false, 3);
+    r.tick(3);
+    r.add(4, 2, 1, 100, 1000);               // an offer through both
+    assert(r.s.account().position == 100);   // not 160
+    assert(r.s.strategy().got.empty());
+    r.tick(5);
+    const auto& g = r.s.strategy().got;
+    assert(g.size() == 2 && g[0].id == high && g[0].shares == 80 && g[1].id == low && g[1].shares == 20);
+    Rig q({FillModel::Queue, 0, 0, 0, 0});   // same price: first come, first served
+    q.s.send(0, 1000, 60, false, 1); q.s.send(0, 1000, 60, false, 2);
+    q.tick(2);
+    q.add(3, 1, 0, 70, 1000);
+    q.cut(4, 1, 70, true);
+    q.tick(5);
+    assert(q.s.account().position == 70 && q.s.strategy().got[0].id == 1 && q.s.strategy().got[0].shares == 60);
+    std::puts("volume shared once .. ok");
+}
+
+// A quote rejected during a halt must not be remembered as live.
+static void test_maker_requotes() {
+    QuoteMaker::Config c;
+    c.start = 0;
+    Market m;
+    SymbolSim<QuoteMaker> s(L, {FillModel::Queue, 10, 10, 0, 0}, QuoteMaker(c));
+    m.add(1, L, 0, 100, 1000);
+    m.add(2, L, 1, 100, 1010);
+    s.on_book(m, 100);                       // quotes both sides...
+    s.on_trading_state(false);               // ...into a halt
+    s.on_clock(m, 200);
+    assert(s.rejected() == 2 && s.working() == 0);
+    s.on_trading_state(true);
+    s.on_book(m, 300);
+    s.on_clock(m, 400);
+    assert(s.working() == 2);
+    std::puts("requote after halt .. ok");
+}
+
 static void test_latency() {
     Rig r({FillModel::Queue, 100, 50, 0, 0});
     r.add(0, 1, 0, 200, 1000);
@@ -174,6 +215,8 @@ static void test_queue_vs_bruteforce() {
 int main() {
     test_queue();
     test_touch_vs_queue();
+    test_shared_volume();
+    test_maker_requotes();
     test_latency();
     test_taker_fees_halt();
     test_queue_vs_bruteforce();

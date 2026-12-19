@@ -152,9 +152,62 @@ static void test_order_path() {
                 (unsigned long long)fills, (unsigned long long)blocked);
 }
 
+// Feed goes stale with no further book updates: quotes must still come out, and
+// come back once it recovers.
+static void test_stale_feed() {
+    QuoteMaker::Config c;
+    c.start = 0;
+    Market m;
+    OmsLimits l;
+    SymbolSim<Gateway<QuoteMaker>> s(1, {FillModel::Queue, 10, 10, 0, 0}, Gateway<QuoteMaker>(QuoteMaker(c), "TEST", l));
+    m.add(1, 1, 0, 100, 10000);
+    m.add(2, 1, 1, 100, 10010);
+    s.on_book(m, 100);
+    s.on_clock(m, 150);
+    assert(s.working() == 2);
+    s.on_feed_stale(true, 200);
+    s.on_clock(m, 250);
+    OrderManager& oms = s.strategy().oms();
+    assert(s.working() == 0 && oms.open_orders() == 0);
+    const uint64_t sent = oms.sent();
+    s.on_book(m, 300);
+    assert(oms.sent() == sent && oms.refused(Refusal::StaleFeed) == 2);
+    s.on_feed_stale(false, 400);
+    s.on_book(m, 410);
+    s.on_clock(m, 450);
+    assert(s.working() == 2 && oms.killed() == KillReason::None);
+    std::puts("stale feed ......... ok");
+}
+
+// Closing out must work with the order-size limit in force.
+static void test_flat_by_close() {
+    QuoteMaker::Config c;
+    c.start = 0; c.stop = 1'000; c.flat = 2'000;
+    Market m;
+    OmsLimits l;
+    l.max_order_shares = 100; l.max_position = 300;
+    SymbolSim<Gateway<QuoteMaker>> s(1, {FillModel::Queue, 1, 1, 0, 0}, Gateway<QuoteMaker>(QuoteMaker(c), "TEST", l));
+    m.add(1, 1, 0, 1000, 10000);
+    m.add(2, 1, 1, 1000, 10010);
+    uint64_t ts = 10;
+    for (int i = 0; i < 3; ++i, ts += 10) {   // three sellers hit our bid
+        s.on_book(m, ts);
+        s.on_clock(m, ts + 2);
+        s.on_added({ts + 2, 10000, 100, 1, 1});
+        s.on_clock(m, ts + 5);
+    }
+    assert(s.account().position == 300);
+    for (ts = 2'000; ts < 10'000'000'000; ts += 500'000'000) { s.on_clock(m, ts); s.on_book(m, ts); }
+    assert(s.account().position == 0 && s.working() == 0);
+    assert(s.strategy().oms().refused(Refusal::OrderSize) == 0);
+    std::puts("flat by the close .. ok");
+}
+
 int main() {
     test_ouch();
     test_limits();
+    test_stale_feed();
+    test_flat_by_close();
     test_order_path();
     std::puts("ALL ORDER TESTS PASSED");
     return 0;
