@@ -52,10 +52,40 @@ inline uint64_t now_ns() {
 // (0 anomalies), and listeners must treat the book as state, not as a diff.
 struct NullListener {};
 
+// Optional finer-grained hooks, detected at compile time. A listener that
+// declares them gets called; one that doesn't pays nothing, not even a branch.
+//
+//   on_before_add(const Market&, locate, ts)  before an order joins the book
+//   on_resting(const Market&, Resting)    before a resting order shrinks/leaves
+//   on_added(const Market&, Added)        after an order joins the book
+//   on_trading_state(locate, trading)     halt / resume
+struct Resting {
+    uint64_t ts;
+    uint32_t price, shares, seq;  // seq: the resting order's arrival number
+    uint16_t locate;
+    uint8_t side;
+    bool executed;                // traded, as opposed to cancelled/replaced
+};
+struct Added {
+    uint64_t ts;
+    uint32_t price, shares;
+    uint16_t locate;
+    uint8_t side;
+};
+
 template <class Listener = NullListener>
 class Feed {
   public:
     static constexpr bool kHooked = !std::is_same_v<Listener, NullListener>;
+    static constexpr bool kBeforeAdd = requires(Listener& l, const Market& m) {
+        l.on_before_add(m, uint16_t{}, uint64_t{});
+    };
+    static constexpr bool kResting =
+        requires(Listener& l, const Market& m) { l.on_resting(m, Resting{}); };
+    static constexpr bool kAdded =
+        requires(Listener& l, const Market& m) { l.on_added(m, Added{}); };
+    static constexpr bool kState =
+        requires(Listener& l) { l.on_trading_state(uint16_t{}, true); };
 
     Feed() : loc2sym_(1 << 16) {}
     explicit Feed(Listener& l) : loc2sym_(1 << 16), listener_(&l) {}
@@ -111,26 +141,47 @@ class Feed {
                     ++mkt.stat_bad_order;
                     break;
                 }
+                if constexpr (kBeforeAdd)
+                    listener_->on_before_add(mkt, be16(m + off::locate),
+                                             be48(m + off::timestamp));
                 if (mkt.add(be64(m + off::a_ref), be16(m + off::locate),
                             side == 'B' ? 0 : 1, be32(m + off::a_shares),
-                            be32(m + off::a_price)))
+                            be32(m + off::a_price))) {
+                    added(m, side == 'B' ? 0 : 1, be32(m + off::a_price),
+                          be32(m + off::a_shares));
                     hook(m);
+                }
                 break;
             }
             case Executed:
             case ExecutedPx:  // prints at another price; BOOK impact is identical
             case Cancel:
+                resting(m, be64(m + off::e_ref), be32(m + off::e_shares), t != Cancel);
                 mkt.reduce(be64(m + off::e_ref), be32(m + off::e_shares));
                 hook(m);
                 break;
             case Delete:
+                resting(m, be64(m + off::d_ref), ~0u, false);
                 mkt.remove(be64(m + off::d_ref));
                 hook(m);
                 break;
-            case Replace:
+            case Replace: {
+                uint8_t side = 0;
+                if constexpr (kAdded)
+                    if (const Order* o = mkt.order(be64(m + off::u_orig))) side = o->side;
+                resting(m, be64(m + off::u_orig), ~0u, false);
+                const uint64_t before = mkt.stat_replaces;
                 mkt.replace(be64(m + off::u_orig), be64(m + off::u_new),
                             be32(m + off::u_shares), be32(m + off::u_price));
+                if (mkt.stat_replaces != before)
+                    added(m, side, be32(m + off::u_price), be32(m + off::u_shares));
                 hook(m);
+                break;
+            }
+            case TradingAction:
+                if constexpr (kState)
+                    listener_->on_trading_state(be16(m + off::locate),
+                                                m[off::h_state] == 'T');
                 break;
             case StockDir: {
                 uint16_t loc = be16(m + off::locate);
@@ -159,6 +210,21 @@ class Feed {
     uint64_t stat_malformed = 0;
 
   private:
+    inline void resting(const uint8_t* m, uint64_t ref, uint32_t shares, bool executed) {
+        if constexpr (kResting) {
+            const Order* o = mkt.order(ref);
+            if (!o) return;
+            listener_->on_resting(
+                mkt, Resting{itch::be48(m + itch::off::timestamp), mkt.price_of(*o),
+                             shares < o->shares ? shares : o->shares, o->seq, o->locate,
+                             o->side, executed});
+        }
+    }
+    inline void added(const uint8_t* m, uint8_t side, uint32_t price, uint32_t shares) {
+        if constexpr (kAdded)
+            listener_->on_added(mkt, Added{itch::be48(m + itch::off::timestamp), price,
+                                           shares, itch::be16(m + itch::off::locate), side});
+    }
     inline void hook(const uint8_t* m) {
         if constexpr (kHooked) {
             if (listener_)  // one predicted branch; only in hooked builds

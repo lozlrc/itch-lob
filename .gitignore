@@ -5,6 +5,7 @@ data/
 build/
 itchlob
 pipeline
+backtest
 bench_ring
 genitch
 *.o

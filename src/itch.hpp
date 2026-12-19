@@ -40,6 +40,7 @@ inline uint64_t be64(const uint8_t* p) {
 enum Type : uint8_t {
     SystemEvent   = 'S',
     StockDir      = 'R',
+    TradingAction = 'H',
     AddOrder      = 'A',
     AddOrderMPID  = 'F',
     Executed      = 'E',
@@ -76,6 +77,8 @@ constexpr int u_shares = 27;
 constexpr int u_price  = 31;
 // R
 constexpr int r_stock = 11;
+// H
+constexpr int h_state = 19;  // 'T' trading, 'H' halted, 'P' paused, 'Q' quote-only
 }  // namespace off
 
 // Shortest valid length per type the engine reads fields from; 1 for types it
@@ -91,6 +94,7 @@ inline constexpr uint16_t min_len(uint8_t type) {
         case Delete:       return 19;
         case Replace:      return 35;
         case StockDir:     return 39;
+        case TradingAction: return 25;
         default:           return 1;
     }
 }

@@ -158,6 +158,15 @@ class Market {
         return t;
     }
 
+    // Visit (price, qty) from the best level outward until `f` returns false.
+    template <class F>
+    void walk(uint16_t locate, uint8_t side, F&& f) const {
+        const Book& b = books_[locate];
+        const Side& v = side == 0 ? b.bids : b.asks;
+        for (auto it = v.rbegin(); it != v.rend(); ++it)
+            if (!f(levels_[it->second].price, levels_[it->second].qty)) return;
+    }
+
     // Top-k (price, qty) pairs, best first.
     std::vector<std::pair<uint32_t, uint64_t>> depth(uint16_t locate, uint8_t side,
                                                      size_t k) const {
